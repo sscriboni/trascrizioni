@@ -1,0 +1,39 @@
+# Ambiente e credenziali segrete
+.env
+.env.*
+!.env.example
+
+# Trascrizioni e file di output generati
+output/
+testo.txt
+
+# Cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Ambienti virtuali
+venv/
+.venv/
+env/
+ENV/
+
+# File multimediali audio/video
+*.mp3
+*.mp4
+*.wav
+*.m4a
+*.ogg
+*.aac
+*.wma
+*.avi
+*.mkv
+*.mov
+
+# File di sistema e configurazioni IDE
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+NTUSER.DAT*
+ntuser.dat*

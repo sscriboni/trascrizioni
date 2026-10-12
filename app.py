@@ -1,0 +1,399 @@
+import os
+import tempfile
+from pathlib import Path
+import streamlit as st
+
+from transcription_service import transcribe_whisper, transcribe_gemini_audio
+from gemini_service import get_stored_api_key, save_api_key, correct_transcription, generate_topic_breakdown
+from export_utils import save_transcription_session, OUTPUT_DIR
+
+st.set_page_config(
+    page_title="Studio Trascrizioni & Analisi Gemini",
+    page_icon="🎙️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# Inizializzazione Session State
+if "raw_text" not in st.session_state:
+    st.session_state.raw_text = ""
+if "srt_text" not in st.session_state:
+    st.session_state.srt_text = ""
+if "corrected_text" not in st.session_state:
+    st.session_state.corrected_text = ""
+if "breakdown_text" not in st.session_state:
+    st.session_state.breakdown_text = ""
+if "current_audio_name" not in st.session_state:
+    st.session_state.current_audio_name = ""
+if "saved_paths" not in st.session_state:
+    st.session_state.saved_paths = {}
+
+# --- SIDEBAR: Configurazione ---
+with st.sidebar:
+    st.title("⚙️ Impostazioni")
+
+    st.subheader("🔑 Google Gemini API")
+    stored_key = get_stored_api_key() or ""
+    api_key_input = st.text_input(
+        "Chiave API:",
+        value=stored_key,
+        type="password",
+        help="Inserisci la tua chiave API di Google AI Studio (Gemini). Verrà utilizzata per l'analisi e la correzione.",
+    )
+
+    col_key_save, col_key_status = st.columns([1, 1])
+    with col_key_save:
+        if st.button("💾 Salva in .env"):
+            if api_key_input.strip():
+                save_api_key(api_key_input)
+                st.success("Chiave salvata!")
+            else:
+                st.warning("Inserisci una chiave valida.")
+
+    with col_key_status:
+        if api_key_input.strip():
+            st.caption("🟢 Chiave presente")
+        else:
+            st.caption("🔴 Chiave mancante")
+
+    st.divider()
+
+    st.subheader("🎙️ Motore di Trascrizione")
+    engine_choice = st.radio(
+        "Modalità ASR:",
+        options=["Cloud: Gemini Audio (Rapido ⚡)", "Locale: faster-whisper (Offline 🔒)"],
+        index=0,
+        help="Gemini Audio carica il file su File API e trascrive 1 ora di audio in circa 1-2 minuti. Whisper elabora in locale su CPU senza usare internet.",
+    )
+
+    whisper_model = "small"
+    if "faster-whisper" in engine_choice:
+        whisper_model = st.selectbox(
+            "Modello Whisper:",
+            options=["tiny", "base", "small", "medium", "large-v3"],
+            index=2,
+            help="'small' offre il miglior compromesso tra velocità e accuratezza su CPU. 'medium' è più preciso ma più lento per file da 1 ora.",
+        )
+
+    st.subheader("🧠 Modello Gemini")
+    gemini_model = st.selectbox(
+        "Modello Gemini:",
+        options=[
+            "gemini-flash-lite-latest",
+            "gemini-3.5-flash-lite",
+            "gemini-flash-latest",
+            "gemini-pro-latest",
+        ],
+        index=0,
+        help="gemini-flash-lite-latest è ultra-veloce e ha altissima disponibilità per evitare l'errore di sovraccarico temporaneo (503).",
+    )
+
+    st.divider()
+    st.caption(f"📁 **Archivio locale:** `{OUTPUT_DIR.resolve()}`")
+
+# --- AREA PRINCIPALE ---
+st.title("🎙️ Studio Trascrizioni & Analisi Gemini")
+st.markdown(
+    "Trascrivi registrazioni di lunga durata (~1 ora), ottieni una **revisione formale fedele al 100%** "
+    "e un report strutturato con **Dettaglio per Argomenti Trattati**."
+)
+
+# Selezione sorgente audio
+audio_source_type = st.radio(
+    "Seleziona origine audio:",
+    options=["Carica file (Drag & Drop)", "Seleziona da file già presenti nella cartella di progetto"],
+    horizontal=True,
+)
+
+audio_file_path = None
+audio_file_name = None
+
+workspace_dir = Path(__file__).parent
+media_extensions = {".mp3", ".mp4", ".wav", ".m4a", ".ogg", ".aac", ".wma"}
+
+if audio_source_type == "Carica file (Drag & Drop)":
+    uploaded_file = st.file_uploader(
+        "Trascina qui il file audio o video:",
+        type=["mp3", "mp4", "wav", "m4a", "ogg", "aac"],
+    )
+    if uploaded_file:
+        audio_file_name = uploaded_file.name
+        # Salva in file temporaneo su disco per permettere l'elaborazione
+        temp_dir = Path(tempfile.gettempdir()) / "trascrizioni_upload"
+        temp_dir.mkdir(exist_ok=True)
+        temp_path = temp_dir / uploaded_file.name
+        temp_path.write_bytes(uploaded_file.getbuffer())
+        audio_file_path = str(temp_path)
+else:
+    available_files = [f.name for f in workspace_dir.iterdir() if f.suffix.lower() in media_extensions]
+    if available_files:
+        selected_name = st.selectbox("File rilevati nella cartella:", available_files)
+        audio_file_name = selected_name
+        audio_file_path = str(workspace_dir / selected_name)
+    else:
+        st.info("Nessun file audio/video rilevato nella cartella del progetto.")
+
+# Player Audio
+if audio_file_path and Path(audio_file_path).is_file():
+    st.audio(audio_file_path)
+    file_size_mb = Path(audio_file_path).stat().st_size / (1024 * 1024)
+    st.caption(f"📄 File: **{audio_file_name}** | Dimensione: **{file_size_mb:.1f} MB**")
+
+# Configurazione Contesto Registrazione
+st.subheader("🎯 Tipologia & Contesto della Registrazione")
+col_tipo, col_custom = st.columns([1.3, 1.7])
+
+with col_tipo:
+    rec_type_choice = st.selectbox(
+        "Seleziona il tipo di audio:",
+        options=[
+            "🎓 Lezione universitaria / Didattica",
+            "💼 Riunione di lavoro / Meeting aziendale",
+            "🎙️ Intervista / Podcast",
+            "🏛️ Seminario / Conferenza / Speech",
+            "📝 Generale / Nota vocale",
+            "✏️ Altro (personalizzato)",
+        ],
+        index=0,
+        help="Adatta la correzione fonetica dei termini tecnici e la struttura esecutiva del report tematico."
+    )
+
+custom_type_val = ""
+if "Altro" in rec_type_choice:
+    with col_custom:
+        custom_type_val = st.text_input(
+            "Specifica il tipo di registrazione:",
+            placeholder="es. Colloquio clinico, Sessione di coaching, Esame orale...",
+            help="Descrivi in poche parole il formato dell'audio."
+        )
+
+effective_rec_type = custom_type_val.strip() if ("Altro" in rec_type_choice and custom_type_val.strip()) else rec_type_choice
+
+extra_context_notes = st.text_input(
+    "💡 Note di contesto o termini specialistici (opzionale):",
+    placeholder="es. Materia: Diritto Privato; termini: usucapione, sinallagma; docente: Prof. Bianchi...",
+    help="Inserisci parole chiave insolite, nomi propri, acronimi o l'argomento: Gemini li userà come riferimento per azzerare gli errori di trascrizione."
+)
+
+st.divider()
+
+# Controlli di esecuzione
+col_btn, col_chk1, col_chk2, col_chk3 = st.columns([2, 1.2, 1.5, 1.8])
+
+with col_btn:
+    start_btn = st.button("🚀 Avvia Elaborazione Completa", type="primary", use_container_width=True)
+
+with col_chk1:
+    do_transcribe = st.checkbox("1. Trascrizione", value=True)
+with col_chk2:
+    do_correct = st.checkbox("2. Correzione Gemini", value=True)
+with col_chk3:
+    do_breakdown = st.checkbox("3. Dettaglio Argomenti", value=True)
+
+# ESECUZIONE DELLA PIPELINE
+if start_btn:
+    if not audio_file_path:
+        st.error("Seleziona o carica un file audio prima di avviare il processo.")
+    else:
+        active_key = api_key_input.strip()
+        needs_gemini = ("Gemini Audio" in engine_choice and do_transcribe) or do_correct or do_breakdown
+        if needs_gemini and not active_key:
+            st.error("È richiesta la Chiave API di Gemini per completare i passaggi selezionati. Inseriscila nella barra laterale.")
+        else:
+            st.session_state.current_audio_name = audio_file_name
+            status_container = st.status("Elaborazione in corso...", expanded=True)
+            prog_bar = st.progress(0.0)
+
+            try:
+                # 1. TRASCRIZIONE
+                if do_transcribe:
+                    status_container.update(label=f"Fase 1/3: Trascrizione audio ({effective_rec_type})...", state="running")
+
+                    def on_progress(p: float, msg: str):
+                        prog_bar.progress(p * 0.4)
+                        status_container.write(f"🎙️ {msg}")
+
+                    if "Gemini Audio" in engine_choice:
+                        raw_txt, srt_txt, _ = transcribe_gemini_audio(
+                            file_path=audio_file_path,
+                            api_key=active_key,
+                            model_name=gemini_model,
+                            recording_type=effective_rec_type,
+                            extra_context=extra_context_notes,
+                            progress_callback=on_progress,
+                        )
+                    else:
+                        raw_txt, srt_txt, _ = transcribe_whisper(
+                            file_path=audio_file_path,
+                            model_size=whisper_model,
+                            progress_callback=on_progress,
+                        )
+
+                    st.session_state.raw_text = raw_txt
+                    st.session_state.srt_text = srt_txt
+                    prog_bar.progress(0.4)
+                    status_container.write("✅ Trascrizione grezza completata!")
+
+                # 2. CORREZIONE GEMINI
+                if do_correct and st.session_state.raw_text:
+                    status_container.update(label=f"Fase 2/3: Correzione formale contestualizzata ({effective_rec_type})...", state="running")
+                    status_container.write(f"✨ Invio a {gemini_model} per correzione specialistica con focus su {effective_rec_type}...")
+                    prog_bar.progress(0.55)
+
+                    corrected = correct_transcription(
+                        raw_text=st.session_state.raw_text,
+                        api_key=active_key,
+                        model_name=gemini_model,
+                        recording_type=effective_rec_type,
+                        extra_context=extra_context_notes,
+                        status_callback=lambda msg: status_container.write(msg),
+                    )
+                    st.session_state.corrected_text = corrected
+                    prog_bar.progress(0.75)
+                    status_container.write("✅ Trascrizione corretta con successo!")
+
+                # 3. DETTAGLIO PER ARGOMENTI TRATTATI
+                if do_breakdown:
+                    text_for_summary = st.session_state.corrected_text or st.session_state.raw_text
+                    if text_for_summary:
+                        status_container.update(label=f"Fase 3/3: Generazione Dettaglio Argomenti ({effective_rec_type})...", state="running")
+                        status_container.write(f"📊 Analisi tematica e report su misura per {effective_rec_type} con {gemini_model}...")
+                        prog_bar.progress(0.85)
+
+                        breakdown = generate_topic_breakdown(
+                            text=text_for_summary,
+                            api_key=active_key,
+                            model_name=gemini_model,
+                            recording_type=effective_rec_type,
+                            extra_context=extra_context_notes,
+                            status_callback=lambda msg: status_container.write(msg),
+                        )
+                        st.session_state.breakdown_text = breakdown
+                        prog_bar.progress(0.95)
+                        status_container.write("✅ Dettaglio argomenti generato con successo!")
+
+                # Salvataggio automatico sessione su disco
+                saved = save_transcription_session(
+                    original_filename=audio_file_name,
+                    raw_text=st.session_state.raw_text,
+                    srt_text=st.session_state.srt_text,
+                    corrected_text=st.session_state.corrected_text,
+                    breakdown_text=st.session_state.breakdown_text,
+                    recording_type=effective_rec_type,
+                )
+                st.session_state.saved_paths = {k: str(v) for k, v in saved.items()}
+
+                prog_bar.progress(1.0)
+                status_container.update(label="🎉 Elaborazione completata e file salvati in archivio!", state="complete")
+
+            except Exception as e:
+                status_container.update(label=f"❌ Errore durante l'elaborazione: {str(e)}", state="error")
+                st.exception(e)
+
+# --- VISUALIZZAZIONE RISULTATI ---
+if st.session_state.raw_text or st.session_state.corrected_text or st.session_state.breakdown_text:
+    st.divider()
+
+    # Notifica cartella salvata
+    if st.session_state.saved_paths:
+        report_p = st.session_state.saved_paths.get("report_md")
+        if report_p:
+            parent_dir = Path(report_p).parent
+            st.success(f"💾 Tutti i file della sessione sono stati salvati in: `{parent_dir}`")
+
+    tab_breakdown, tab_corrected, tab_raw = st.tabs([
+        "📊 Dettaglio Argomenti Trattati",
+        "✨ Trascrizione Corretta",
+        "📝 Trascrizione Grezza",
+    ])
+
+    # TAB 1: DETTAGLIO ARGOMENTI TRATTATI
+    with tab_breakdown:
+        if st.session_state.breakdown_text:
+            col_b_act1, col_b_act2 = st.columns([1, 4])
+            with col_b_act1:
+                st.download_button(
+                    label="⬇️ Scarica Markdown (.md)",
+                    data=st.session_state.breakdown_text,
+                    file_name=f"{st.session_state.current_audio_name}_argomenti.md",
+                    mime="text/markdown",
+                    use_container_width=True,
+                )
+            with col_b_act2:
+                if st.button("🔄 Rigenera Analisi Argomenti"):
+                    with st.spinner("Rigenerazione dettaglio argomenti..."):
+                        src = st.session_state.corrected_text or st.session_state.raw_text
+                        st.session_state.breakdown_text = generate_topic_breakdown(
+                            text=src,
+                            api_key=api_key_input.strip(),
+                            model_name=gemini_model,
+                        )
+                        st.rerun()
+
+            st.markdown(st.session_state.breakdown_text)
+        else:
+            st.info("Nessun riassunto o dettaglio argomenti generato. Seleziona la casella corrispondente e avvia l'elaborazione.")
+
+    # TAB 2: TRASCRIZIONE CORRETTA
+    with tab_corrected:
+        if st.session_state.corrected_text:
+            col_c_act1, col_c_act2, col_c_act3 = st.columns([1, 1, 3])
+            with col_c_act1:
+                st.download_button(
+                    label="⬇️ Scarica TXT",
+                    data=st.session_state.corrected_text,
+                    file_name=f"{st.session_state.current_audio_name}_corretto.txt",
+                    mime="text/plain",
+                    use_container_width=True,
+                )
+            with col_c_act2:
+                st.download_button(
+                    label="⬇️ Scarica MD",
+                    data=f"# Trascrizione Corretta: {st.session_state.current_audio_name}\n\n{st.session_state.corrected_text}",
+                    file_name=f"{st.session_state.current_audio_name}_corretto.md",
+                    mime="text/markdown",
+                    use_container_width=True,
+                )
+            with col_c_act3:
+                if st.button("🔄 Rigenera Correzione"):
+                    with st.spinner("Rigenerazione correzione in corso..."):
+                        st.session_state.corrected_text = correct_transcription(
+                            raw_text=st.session_state.raw_text,
+                            api_key=api_key_input.strip(),
+                            model_name=gemini_model,
+                        )
+                        st.rerun()
+
+            st.text_area("Testo Corretto e Revisionato:", value=st.session_state.corrected_text, height=450)
+        else:
+            st.info("Nessuna trascrizione corretta generata. Seleziona la casella corrispondente e avvia l'elaborazione.")
+
+    # TAB 3: TRASCRIZIONE GREZZA
+    with tab_raw:
+        if st.session_state.raw_text:
+            col_r_act1, col_r_act2, _ = st.columns([1, 1, 3])
+            with col_r_act1:
+                st.download_button(
+                    label="⬇️ Scarica TXT Grezzo",
+                    data=st.session_state.raw_text,
+                    file_name=f"{st.session_state.current_audio_name}_grezzo.txt",
+                    mime="text/plain",
+                    use_container_width=True,
+                )
+            with col_r_act2:
+                if st.session_state.srt_text:
+                    st.download_button(
+                        label="⬇️ Scarica Sottotitoli (.srt)",
+                        data=st.session_state.srt_text,
+                        file_name=f"{st.session_state.current_audio_name}.srt",
+                        mime="text/plain",
+                        use_container_width=True,
+                    )
+
+            view_format = st.radio("Visualizza come:", ["Testo continuo", "Sottotitoli con timestamp (SRT)"], horizontal=True)
+            if view_format == "Testo continuo":
+                st.text_area("Trascrizione Grezza:", value=st.session_state.raw_text, height=400)
+            else:
+                st.text_area("Sottotitoli SRT:", value=st.session_state.srt_text, height=400)
+        else:
+            st.info("Nessuna trascrizione grezza presente.")
