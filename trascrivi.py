@@ -75,8 +75,24 @@ def transcribe_media(
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Uso: python transcribe.py percorso_file.mp4")
+        print("Uso: python trascrivi.py percorso_file.mp3 [altro_file1.mp3 altro_file2.mp3 ...]")
         sys.exit(1)
 
-    target_file = sys.argv[1]
-    transcribe_media(target_file)
+    input_files = sys.argv[1:]
+    if len(input_files) > 1:
+        from audio_utils import concatenate_audio_files
+        print(f"\n🔗 Rilevati {len(input_files)} file audio per la lezione. Avvio concatenazione...")
+        unified_audio, parts = concatenate_audio_files(
+            input_files,
+            output_format="mp3",
+            progress_callback=lambda p, msg: print(f"[{int(p*100):02d}%] {msg}")
+        )
+        print(f"✅ File lezione unificato creato: {unified_audio}")
+        print("\n--- Composizione della Lezione ---")
+        for p in parts:
+            print(f"  Parte {p['part']}: {p['name']} ({p['start_time_str']} -> {p['end_time_str']}, durata: {p['duration_str']})")
+        print("----------------------------------\n")
+        transcribe_media(unified_audio)
+    else:
+        target_file = input_files[0]
+        transcribe_media(target_file)

@@ -2,6 +2,7 @@ import os
 import sys
 from pathlib import Path
 import av
+from audio_utils import concatenate_audio_files, format_seconds, get_media_info
 
 
 def convert_mp4_to_audio(input_path: str, output_format: str = "mp3") -> Path:
@@ -35,7 +36,7 @@ def convert_mp4_to_audio(input_path: str, output_format: str = "mp3") -> Path:
             codec_name = "aac"
 
         with av.open(str(out_file), mode="w", format=out_container_format) as out_container:
-            # Bitrate ottimale per parlato (64k-128k riduce drasticamente lo spazio)
+            # Bitrate ottimale per parlato (64k riduce drasticamente lo spazio)
             out_stream = out_container.add_stream(codec_name, rate=in_audio_stream.rate)
             out_stream.bit_rate = 64000  # 64 kbps mono/stereo: perfetto per la voce e leggerissimo
 
@@ -61,8 +62,8 @@ def convert_mp4_to_audio(input_path: str, output_format: str = "mp3") -> Path:
     return out_file
 
 
-def pick_file_with_dialog() -> str:
-    """Apre una finestra di dialogo nativa per selezionare il file."""
+def pick_files_with_dialog() -> list:
+    """Apre una finestra di dialogo nativa per selezionare uno o più file."""
     try:
         import tkinter as tk
         from tkinter import filedialog
@@ -70,38 +71,67 @@ def pick_file_with_dialog() -> str:
         root = tk.Tk()
         root.withdraw()
         root.attributes("-topmost", True)
-        file_path = filedialog.askopenfilename(
-            title="Seleziona il video MP4 da convertire in MP3",
-            filetypes=[("File Video", "*.mp4 *.mkv *.mov *.avi *.webm"), ("Tutti i file", "*.*")]
+        files = filedialog.askopenfilenames(
+            title="Seleziona uno o più file audio/video della lezione",
+            filetypes=[
+                ("File Multimediali", "*.mp3 *.m4a *.wav *.aac *.ogg *.mp4 *.mkv *.mov *.avi *.webm"),
+                ("File Video", "*.mp4 *.mkv *.mov *.avi *.webm"),
+                ("File Audio", "*.mp3 *.m4a *.wav *.aac *.ogg"),
+                ("Tutti i file", "*.*"),
+            ]
         )
-        return file_path
+        return list(files)
     except Exception:
-        return ""
+        return []
 
 
 if __name__ == "__main__":
-    target_file = ""
+    target_files = []
 
-    # 1. Se passato come argomento da riga di comando o drag-and-drop
+    # 1. Se passato come argomento da riga di comando
     if len(sys.argv) > 1:
-        target_file = sys.argv[1]
+        target_files = sys.argv[1:]
     else:
-        print("Seleziona il file video da convertire...")
-        target_file = pick_file_with_dialog()
+        print("Seleziona uno o più file audio/video da convertire o concatenare...")
+        target_files = pick_files_with_dialog()
 
-        if not target_file:
+        if not target_files:
             # Fallback manuale da input console
-            user_input = input("Inserisci il percorso del file MP4 (oppure premi INVIO per uscire): ").strip(' "\'')
+            user_input = input("Inserisci il percorso del file (oppure premi INVIO per uscire): ").strip(' "\'')
             if user_input:
-                target_file = user_input
+                target_files = [user_input]
 
-    if target_file and Path(target_file).is_file():
-        try:
-            convert_mp4_to_audio(target_file, output_format="mp3")
-        except Exception as e:
-            print(f"\n❌ Errore durante la conversione: {e}")
+    if not target_files:
+        print("Nessun file selezionato.")
+    elif len(target_files) == 1:
+        single_path = target_files[0]
+        if Path(single_path).is_file():
+            try:
+                convert_mp4_to_audio(single_path, output_format="mp3")
+            except Exception as e:
+                print(f"\n❌ Errore durante la conversione: {e}")
+        else:
+            print(f"File non trovato: {single_path}")
     else:
-        print("Nessun file valido selezionato.")
+        # Più file: chiedi se concatenare in un'unica lezione
+        print(f"\n🔗 Rilevati {len(target_files)} file:")
+        for idx, f in enumerate(target_files, 1):
+            print(f"  {idx}. {Path(f).name}")
+
+        print("\n⏳ Concatenazione in un'unica lezione in corso...")
+        try:
+            out_file, parts = concatenate_audio_files(
+                target_files,
+                output_format="mp3",
+                progress_callback=lambda p, msg: print(f"[{int(p*100):02d}%] {msg}")
+            )
+            print(f"\n✅ Lezione unificata creata con successo: {out_file}")
+            print("\n--- Composizione della Lezione ---")
+            for p in parts:
+                print(f"  Parte {p['part']}: {p['name']} ({p['start_time_str']} -> {p['end_time_str']}, durata: {p['duration_str']})")
+            print("----------------------------------\n")
+        except Exception as e:
+            print(f"\n❌ Errore durante la concatenazione: {e}")
 
     if len(sys.argv) <= 1:
         input("\nPremi INVIO per chiudere...")
