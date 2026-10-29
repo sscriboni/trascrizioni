@@ -6,7 +6,15 @@ from pathlib import Path
 import streamlit as st
 
 from transcription_service import transcribe_whisper, transcribe_gemini_audio
-from gemini_service import get_stored_api_key, save_api_key, correct_transcription, generate_topic_breakdown
+from gemini_service import (
+    get_stored_api_key,
+    save_api_key,
+    correct_transcription_faithful,
+    correct_transcription_fluent,
+    correct_transcription,
+    generate_rielaborato,
+    generate_topic_breakdown,
+)
 from export_utils import (
     save_transcription_session,
     generate_base_prefix,
@@ -38,10 +46,17 @@ if "raw_text" not in st.session_state:
     st.session_state.raw_text = ""
 if "srt_text" not in st.session_state:
     st.session_state.srt_text = ""
-if "corrected_text" not in st.session_state:
-    st.session_state.corrected_text = ""
+if "fluent_text" not in st.session_state:
+    st.session_state.fluent_text = ""
+if "rielaborato_text" not in st.session_state:
+    st.session_state.rielaborato_text = ""
+# Alias retrocompatibilità
 if "breakdown_text" not in st.session_state:
     st.session_state.breakdown_text = ""
+if "faithful_text" not in st.session_state:
+    st.session_state.faithful_text = ""
+if "corrected_text" not in st.session_state:
+    st.session_state.corrected_text = ""
 if "current_audio_name" not in st.session_state:
     st.session_state.current_audio_name = ""
 if "saved_paths" not in st.session_state:
@@ -127,8 +142,8 @@ with st.sidebar:
 # --- AREA PRINCIPALE ---
 st.title("🎙️ Studio Trascrizioni & Analisi Gemini")
 st.markdown(
-    "Trascrivi registrazioni di lunga durata (~1 ora o lezioni complete a più parti), ottieni una **revisione formale fedele al 100%** "
-    "e un report strutturato con **Dettaglio per Argomenti Trattati**."
+    "Trascrivi registrazioni di lunga durata (~1 ora o lezioni complete a più parti), ottieni una **Trascrizione Fluida** "
+    "e il documento **Rielaborato** (saggio critico organico e scomposizione concettuale per studenti delle scuole superiori)."
 )
 
 # Selezione sorgente audio
@@ -432,17 +447,23 @@ extra_context_notes = st.text_input(
 st.divider()
 
 # Controlli di esecuzione
-col_btn, col_chk1, col_chk2, col_chk3 = st.columns([2, 1.2, 1.5, 1.8])
+col_btn, col_chk1, col_chk2 = st.columns([1.8, 1.4, 1.4])
 
 with col_btn:
-    start_btn = st.button("🚀 Avvia Elaborazione Completa", type="primary", use_container_width=True)
+    start_btn = st.button("🚀 Avvia Elaborazione", type="primary", use_container_width=True)
 
 with col_chk1:
-    do_transcribe = st.checkbox("1. Trascrizione", value=True)
+    do_fluent = st.checkbox(
+        "1. Trascrizione Fluida",
+        value=True,
+        help="Trascrive l'audio ed elabora direttamente la trascrizione fluida ed editoriale (senza passaggi intermedi non necessari)."
+    )
 with col_chk2:
-    do_correct = st.checkbox("2. Correzione Gemini", value=True)
-with col_chk3:
-    do_breakdown = st.checkbox("3. Dettaglio Argomenti", value=True)
+    do_rielaborato = st.checkbox(
+        "2. Rielaborato",
+        value=True,
+        help="Genera l'elaborazione discorsiva e approfondita in prosa fluida per studenti delle superiori (senza elenchi puntati a catena, senza prima persona, senza oralità, con concetti chiave in grassetto)."
+    )
 
 # ESECUZIONE DELLA PIPELINE
 if start_btn:
@@ -450,7 +471,7 @@ if start_btn:
         st.error("Seleziona o carica un file audio prima di avviare il processo.")
     else:
         active_key = api_key_input.strip()
-        needs_gemini = ("Gemini Audio" in engine_choice and do_transcribe) or do_correct or do_breakdown
+        needs_gemini = ("Gemini Audio" in engine_choice and do_fluent) or do_fluent or do_rielaborato
         if needs_gemini and not active_key:
             st.error("È richiesta la Chiave API di Gemini per completare i passaggi selezionati. Inseriscila nella barra laterale.")
         else:
@@ -472,9 +493,9 @@ if start_btn:
             prog_bar = st.progress(0.0)
 
             try:
-                # 1. TRASCRIZIONE
-                if do_transcribe:
-                    status_container.update(label=f"Fase 1/3: Trascrizione audio ({effective_rec_type})...", state="running")
+                # 1. TRASCRIZIONE AUDIO & GENERAZIONE TRASCRIZIONE FLUIDA
+                if do_fluent:
+                    status_container.update(label=f"Fase 1/2: Trascrizione audio ({effective_rec_type})...", state="running")
 
                     def on_progress(p: float, msg: str):
                         prog_bar.progress(p * 0.4)
@@ -498,54 +519,53 @@ if start_btn:
 
                     st.session_state.raw_text = raw_txt
                     st.session_state.srt_text = srt_txt
-                    prog_bar.progress(0.4)
-                    status_container.write("✅ Trascrizione grezza completata!")
+                    prog_bar.progress(0.40)
+                    status_container.write("✅ Trascrizione audio acquisita!")
 
-                # 2. CORREZIONE GEMINI
-                if do_correct and st.session_state.raw_text:
-                    status_container.update(label=f"Fase 2/3: Correzione formale contestualizzata ({effective_rec_type})...", state="running")
-                    status_container.write(f"✨ Invio a {gemini_model} per correzione specialistica con focus su {effective_rec_type}...")
-                    prog_bar.progress(0.55)
+                    # Rielaborazione stilistica fluida diretta
+                    status_container.update(label=f"Fase 1/2: Elaborazione Trascrizione Fluida ed Editoriale...", state="running")
+                    status_container.write(f"📖 Rielaborazione stilistica scorrevole senza intercalari né anacoluti con {gemini_model}...")
 
-                    corrected = correct_transcription(
-                        raw_text=st.session_state.raw_text,
+                    fluent = correct_transcription_fluent(
+                        text=raw_txt,
                         api_key=active_key,
                         model_name=gemini_model,
                         recording_type=effective_rec_type,
                         extra_context=effective_extra_context,
                         status_callback=lambda msg: status_container.write(msg),
                     )
-                    st.session_state.corrected_text = corrected
-                    prog_bar.progress(0.75)
-                    status_container.write("✅ Trascrizione corretta con successo!")
+                    st.session_state.fluent_text = fluent
+                    prog_bar.progress(0.65)
+                    status_container.write("✅ Trascrizione fluida completata con successo!")
 
-                # 3. DETTAGLIO PER ARGOMENTI TRATTATI
-                if do_breakdown:
-                    text_for_summary = st.session_state.corrected_text or st.session_state.raw_text
-                    if text_for_summary:
-                        status_container.update(label=f"Fase 3/3: Generazione Dettaglio Argomenti ({effective_rec_type})...", state="running")
-                        status_container.write(f"📊 Analisi tematica e report su misura per {effective_rec_type} con {gemini_model}...")
-                        prog_bar.progress(0.85)
+                # 2. GENERAZIONE DEL RIELABORATO
+                if do_rielaborato:
+                    source_for_rielab = st.session_state.fluent_text or st.session_state.raw_text
+                    if source_for_rielab:
+                        status_container.update(label=f"Fase 2/2: Generazione del Rielaborato ({effective_rec_type})...", state="running")
+                        status_container.write(f"📑 Redazione saggio critico organico e scomposizione concettuale per studenti con {gemini_model}...")
+                        prog_bar.progress(0.75)
 
-                        breakdown = generate_topic_breakdown(
-                            text=text_for_summary,
+                        rielab_res = generate_rielaborato(
+                            text=source_for_rielab,
                             api_key=active_key,
                             model_name=gemini_model,
                             recording_type=effective_rec_type,
                             extra_context=effective_extra_context,
                             status_callback=lambda msg: status_container.write(msg),
                         )
-                        st.session_state.breakdown_text = breakdown
+                        st.session_state.rielaborato_text = rielab_res
+                        st.session_state.breakdown_text = rielab_res
                         prog_bar.progress(0.95)
-                        status_container.write("✅ Dettaglio argomenti generato con successo!")
+                        status_container.write("✅ Rielaborato generato con successo!")
 
-                # Salvataggio automatico sessione su disco
+                # Salvataggio sessione su disco
                 saved = save_transcription_session(
                     original_filename=audio_file_name,
                     raw_text=st.session_state.raw_text,
                     srt_text=st.session_state.srt_text,
-                    corrected_text=st.session_state.corrected_text,
-                    breakdown_text=st.session_state.breakdown_text,
+                    fluent_text=st.session_state.fluent_text,
+                    rielaborato_text=st.session_state.get("rielaborato_text") or st.session_state.get("breakdown_text"),
                     recording_type=effective_rec_type,
                     topic=audio_topic_clean,
                     audio_date=audio_date_val,
@@ -562,7 +582,7 @@ if start_btn:
                 st.exception(e)
 
 # --- VISUALIZZAZIONE RISULTATI ---
-if st.session_state.raw_text or st.session_state.corrected_text or st.session_state.breakdown_text:
+if st.session_state.fluent_text or st.session_state.get("rielaborato_text") or st.session_state.get("breakdown_text"):
     st.divider()
 
     # Prefisso base comune per ZIP e singoli file
@@ -583,16 +603,16 @@ if st.session_state.raw_text or st.session_state.corrected_text or st.session_st
         col_zip_btn, col_zip_info = st.columns([1.8, 2.2])
         with col_zip_btn:
             st.download_button(
-                label=f"⬇️ Scarica Archivio Completo (.ZIP)",
+                label="⬇️ Scarica Archivio Completo (.ZIP)",
                 data=zip_bytes,
                 file_name=current_zip_name,
                 mime="application/zip",
                 type="primary",
                 use_container_width=True,
-                help=f"File: {current_zip_name} (contiene testo grezzo, SRT, testo corretto e riassunto)",
+                help=f"File: {current_zip_name} (contiene {current_prefix}_rielaborato.md, {current_prefix}_fluida.txt, {current_prefix}_fluida.md, {current_prefix}_report.md)",
             )
         with col_zip_info:
-            st.info(f"📁 **Nome Archivio ZIP:** `{current_zip_name}`\n\nContiene tutti i file generati ({current_prefix}_grezzo, {current_prefix}_corretto, {current_prefix}_riassunto).")
+            st.info(f"📁 **Nome Archivio ZIP:** `{current_zip_name}`\n\nContiene i file elaborati: `{current_prefix}_rielaborato.md`, `{current_prefix}_fluida.txt`, `{current_prefix}_fluida.md`, `{current_prefix}_report.md`.")
 
     # Notifica cartella salvata
     if st.session_state.saved_paths:
@@ -601,10 +621,9 @@ if st.session_state.raw_text or st.session_state.corrected_text or st.session_st
             parent_dir = Path(report_p).parent
             st.caption(f"📁 **Percorso su disco:** `{parent_dir}`")
 
-    tab_breakdown, tab_corrected, tab_raw = st.tabs([
-        "📊 Dettaglio Argomenti Trattati",
-        "✨ Trascrizione Corretta",
-        "📝 Trascrizione Grezza",
+    tab_rielaborato, tab_fluent = st.tabs([
+        "Rielaborato",
+        "Trascrizione Fluida",
     ])
 
     # Contesto per eventuale rigenerazione
@@ -616,68 +635,71 @@ if st.session_state.raw_text or st.session_state.corrected_text or st.session_st
         ])
         regen_context = f"{regen_context} | {parts_d}" if regen_context else parts_d
 
-    # TAB 1: DETTAGLIO ARGOMENTI TRATTATI
-    with tab_breakdown:
-        if st.session_state.breakdown_text:
+    # TAB 1: RIELABORATO
+    with tab_rielaborato:
+        rielab_text = st.session_state.get("rielaborato_text") or st.session_state.get("breakdown_text") or ""
+        if rielab_text:
             col_b_act1, col_b_act2 = st.columns([1, 4])
             with col_b_act1:
                 st.download_button(
-                    label="⬇️ Scarica Riassunto (.md)",
-                    data=st.session_state.breakdown_text,
-                    file_name=f"{current_prefix}_riassunto.md",
+                    label="⬇️ Scarica Rielaborato (.md)",
+                    data=rielab_text,
+                    file_name=f"{current_prefix}_rielaborato.md",
                     mime="text/markdown",
                     use_container_width=True,
                 )
             with col_b_act2:
-                if st.button("🔄 Rigenera Analisi Argomenti"):
-                    with st.spinner("Rigenerazione dettaglio argomenti..."):
-                        src = st.session_state.corrected_text or st.session_state.raw_text
-                        st.session_state.breakdown_text = generate_topic_breakdown(
+                if st.button("🔄 Rigenera Rielaborato"):
+                    with st.spinner("Rigenerazione del rielaborato in corso..."):
+                        src = st.session_state.fluent_text or st.session_state.raw_text
+                        st.session_state.rielaborato_text = generate_rielaborato(
                             text=src,
                             api_key=api_key_input.strip(),
                             model_name=gemini_model,
                             recording_type=effective_rec_type,
                             extra_context=regen_context,
                         )
+                        st.session_state.breakdown_text = st.session_state.rielaborato_text
                         st.rerun()
 
             if st.session_state.audio_parts and len(st.session_state.audio_parts) > 1:
-                with st.expander("🧩 Riferimento Parti Audio della Lezione", expanded=False):
+                with st.expander("Riferimento Parti Audio della Lezione", expanded=False):
                     st.markdown(
                         "| Parte | File Sorgente | Inizio | Fine | Durata |\n"
                         "| :---: | :--- | :---: | :---: | :---: |\n" +
                         "\n".join([f"| **{p['part']}** | `{p['name']}` | {p['start_time_str']} | {p['end_time_str']} | {p['duration_str']} |" for p in st.session_state.audio_parts])
                     )
 
-            st.markdown(st.session_state.breakdown_text)
+            st.markdown(rielab_text, unsafe_allow_html=True)
         else:
-            st.info("Nessun riassunto o dettaglio argomenti generato. Seleziona la casella corrispondente e avvia l'elaborazione.")
+            st.info("Nessun rielaborato generato. Seleziona la casella corrispondente e avvia l'elaborazione.")
 
-    # TAB 2: TRASCRIZIONE CORRETTA
-    with tab_corrected:
-        if st.session_state.corrected_text:
-            col_c_act1, col_c_act2, col_c_act3 = st.columns([1, 1, 3])
-            with col_c_act1:
+    # TAB 2: TRASCRIZIONE FLUIDA
+    with tab_fluent:
+        if st.session_state.fluent_text:
+            col_fl_act1, col_fl_act2, col_fl_act3 = st.columns([1, 1, 3])
+            with col_fl_act1:
                 st.download_button(
-                    label="⬇️ Scarica TXT",
-                    data=st.session_state.corrected_text,
-                    file_name=f"{current_prefix}_corretto.txt",
+                    label="⬇️ Scarica TXT Fluido",
+                    data=st.session_state.fluent_text,
+                    file_name=f"{current_prefix}_fluida.txt",
                     mime="text/plain",
                     use_container_width=True,
                 )
-            with col_c_act2:
+            with col_fl_act2:
                 st.download_button(
-                    label="⬇️ Scarica MD",
-                    data=f"# Trascrizione Corretta: {current_prefix}\n\n{st.session_state.corrected_text}",
-                    file_name=f"{current_prefix}_corretto.md",
+                    label="⬇️ Scarica MD Fluido",
+                    data=f"# Trascrizione Fluida: {current_prefix}\n\n{st.session_state.fluent_text}",
+                    file_name=f"{current_prefix}_fluida.md",
                     mime="text/markdown",
                     use_container_width=True,
                 )
-            with col_c_act3:
-                if st.button("🔄 Rigenera Correzione"):
-                    with st.spinner("Rigenerazione correzione in corso..."):
-                        st.session_state.corrected_text = correct_transcription(
-                            raw_text=st.session_state.raw_text,
+            with col_fl_act3:
+                if st.button("🔄 Rigenera Trascrizione Fluida"):
+                    with st.spinner("Rigenerazione versione fluida in corso..."):
+                        src_fluent = st.session_state.raw_text or st.session_state.fluent_text
+                        st.session_state.fluent_text = correct_transcription_fluent(
+                            text=src_fluent,
                             api_key=api_key_input.strip(),
                             model_name=gemini_model,
                             recording_type=effective_rec_type,
@@ -686,51 +708,13 @@ if st.session_state.raw_text or st.session_state.corrected_text or st.session_st
                         st.rerun()
 
             if st.session_state.audio_parts and len(st.session_state.audio_parts) > 1:
-                with st.expander("🧩 Riferimento Parti Audio della Lezione", expanded=False):
+                with st.expander("Riferimento Parti Audio della Lezione", expanded=False):
                     st.markdown(
                         "| Parte | File Sorgente | Inizio | Fine | Durata |\n"
                         "| :---: | :--- | :---: | :---: | :---: |\n" +
                         "\n".join([f"| **{p['part']}** | `{p['name']}` | {p['start_time_str']} | {p['end_time_str']} | {p['duration_str']} |" for p in st.session_state.audio_parts])
                     )
 
-            st.text_area("Testo Corretto e Revisionato:", value=st.session_state.corrected_text, height=450)
+            st.text_area("Testo Fluido ed Editoriale (scorrevole per la lettura):", value=st.session_state.fluent_text, height=450)
         else:
-            st.info("Nessuna trascrizione corretta generata. Seleziona la casella corrispondente e avvia l'elaborazione.")
-
-    # TAB 3: TRASCRIZIONE GREZZA
-    with tab_raw:
-        if st.session_state.raw_text:
-            col_r_act1, col_r_act2, _ = st.columns([1, 1, 3])
-            with col_r_act1:
-                st.download_button(
-                    label="⬇️ Scarica TXT Grezzo",
-                    data=st.session_state.raw_text,
-                    file_name=f"{current_prefix}_grezzo.txt",
-                    mime="text/plain",
-                    use_container_width=True,
-                )
-            with col_r_act2:
-                if st.session_state.srt_text:
-                    st.download_button(
-                        label="⬇️ Scarica Sottotitoli (.srt)",
-                        data=st.session_state.srt_text,
-                        file_name=f"{current_prefix}_grezzo.srt",
-                        mime="text/plain",
-                        use_container_width=True,
-                    )
-
-            if st.session_state.audio_parts and len(st.session_state.audio_parts) > 1:
-                with st.expander("🧩 Riferimento Parti Audio della Lezione", expanded=False):
-                    st.markdown(
-                        "| Parte | File Sorgente | Inizio | Fine | Durata |\n"
-                        "| :---: | :--- | :---: | :---: | :---: |\n" +
-                        "\n".join([f"| **{p['part']}** | `{p['name']}` | {p['start_time_str']} | {p['end_time_str']} | {p['duration_str']} |" for p in st.session_state.audio_parts])
-                    )
-
-            view_format = st.radio("Visualizza come:", ["Testo continuo", "Sottotitoli con timestamp (SRT)"], horizontal=True)
-            if view_format == "Testo continuo":
-                st.text_area("Trascrizione Grezza:", value=st.session_state.raw_text, height=400)
-            else:
-                st.text_area("Sottotitoli SRT:", value=st.session_state.srt_text, height=400)
-        else:
-            st.info("Nessuna trascrizione grezza presente.")
+            st.info("Nessuna trascrizione fluida generata. Seleziona la casella corrispondente e avvia l'elaborazione.")

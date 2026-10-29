@@ -64,8 +64,11 @@ def create_zip_archive_bytes(saved_files: Dict[str, Path]) -> bytes:
 
 def save_transcription_session(
     original_filename: str,
-    raw_text: str,
-    srt_text: str,
+    raw_text: Optional[str] = None,
+    srt_text: Optional[str] = None,
+    fluent_text: Optional[str] = None,
+    rielaborato_text: Optional[str] = None,
+    faithful_text: Optional[str] = None,
     corrected_text: Optional[str] = None,
     breakdown_text: Optional[str] = None,
     recording_type: Optional[str] = None,
@@ -75,10 +78,12 @@ def save_transcription_session(
     audio_parts: Optional[list] = None,
 ) -> Dict[str, Path]:
     """
-    Salva tutti i file generati in una sottocartella dedicata di output,
-    utilizzando lo stesso prefisso identificativo dello zip concatenato al tipo di file.
-    Ritorna un dizionario con i percorsi dei file salvati.
+    Salva i file generati (Rielaborato, Trascrizione Fluida e Report Completo)
+    in una sottocartella dedicata di output e crea l'archivio ZIP con i risultati.
     """
+    final_rielaborato = rielaborato_text or breakdown_text
+    final_faithful = faithful_text or corrected_text
+
     prefix = generate_base_prefix(
         original_filename=original_filename,
         topic=topic,
@@ -91,34 +96,36 @@ def save_transcription_session(
 
     saved_files = {}
 
-    # 1. Trascrizione Grezza
-    raw_path = session_dir / f"{prefix}_grezzo.txt"
-    raw_path.write_text(raw_text, encoding="utf-8")
-    saved_files["raw_txt"] = raw_path
+    # 1. Trascrizione Fluida
+    if fluent_text:
+        fluent_txt_path = session_dir / f"{prefix}_fluida.txt"
+        fluent_txt_path.write_text(fluent_text, encoding="utf-8")
+        saved_files["fluent_txt"] = fluent_txt_path
 
-    # Sottotitoli SRT (Grezzo)
+        fluent_md_path = session_dir / f"{prefix}_fluida.md"
+        fluent_md_path.write_text(f"# Trascrizione Fluida: {prefix}\n\n{fluent_text}\n", encoding="utf-8")
+        saved_files["fluent_md"] = fluent_md_path
+
+    # 2. Rielaborato (Saggio critico e scomposizione concettuale)
+    if final_rielaborato:
+        rielaborato_path = session_dir / f"{prefix}_rielaborato.md"
+        rielaborato_path.write_text(final_rielaborato, encoding="utf-8")
+        saved_files["rielaborato_md"] = rielaborato_path
+        saved_files["breakdown_md"] = rielaborato_path
+
+    # Salvataggio su disco del testo grezzo e SRT (per eventuale recupero interno)
+    if raw_text:
+        raw_path = session_dir / f"{prefix}_grezzo.txt"
+        raw_path.write_text(raw_text, encoding="utf-8")
+        # Non aggiunto a saved_files per non includerlo nello zip dei risultati finali
     if srt_text:
         srt_path = session_dir / f"{prefix}_grezzo.srt"
         srt_path.write_text(srt_text, encoding="utf-8")
-        saved_files["srt"] = srt_path
+    if final_faithful:
+        faith_txt_path = session_dir / f"{prefix}_fedele.txt"
+        faith_txt_path.write_text(final_faithful, encoding="utf-8")
 
-    # 2. Trascrizione Corretta
-    if corrected_text:
-        corr_txt_path = session_dir / f"{prefix}_corretto.txt"
-        corr_txt_path.write_text(corrected_text, encoding="utf-8")
-        saved_files["corrected_txt"] = corr_txt_path
-
-        corr_md_path = session_dir / f"{prefix}_corretto.md"
-        corr_md_path.write_text(f"# Trascrizione Corretta: {prefix}\n\n{corrected_text}\n", encoding="utf-8")
-        saved_files["corrected_md"] = corr_md_path
-
-    # 3. Dettaglio Argomenti & Riassunto
-    if breakdown_text:
-        breakdown_path = session_dir / f"{prefix}_riassunto.md"
-        breakdown_path.write_text(breakdown_text, encoding="utf-8")
-        saved_files["breakdown_md"] = breakdown_path
-
-    # 4. Report Completo Unificato
+    # 3. Report Completo Unificato
     report_path = session_dir / f"{prefix}_report.md"
     type_info = f"- **Tipologia Registrazione:** {recording_type}\n" if recording_type else ""
     topic_info = f"- **Argomento:** {topic}\n" if topic else ""
@@ -137,7 +144,7 @@ def save_transcription_session(
                 f"| {p.get('part', '')} | `{p.get('name', '')}` | {p.get('start_time_str', '')} | {p.get('end_time_str', '')} | {p.get('duration_str', '')} |"
             )
         parts_section = (
-            f"\n### 🧩 Parti Audio Concatenate ({len(audio_parts)} parti unificate):\n"
+            f"\n### Parti Audio Concatenate ({len(audio_parts)} parti unificate):\n"
             "| Parte | File sorgente | Inizio | Fine | Durata |\n"
             "| :---: | :--- | :---: | :---: | :---: |\n"
             + "\n".join(parts_rows)
@@ -145,7 +152,7 @@ def save_transcription_session(
         )
 
     unified_content = [
-        f"# 🎙️ Report Analisi Audio: {prefix}",
+        f"# Report Studio Audio: {prefix}",
         f"- **File originale / Lezione:** {original_filename}",
         f"- **Data generazione:** {datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')}",
         type_info,
@@ -153,25 +160,21 @@ def save_transcription_session(
         date_info,
         parts_section,
         "---\n",
-        "## 📑 Indice dei Contenuti",
-        "1. [Analisi & Dettaglio per Argomenti Trattati](#1-dettaglio-per-argomenti-trattati)",
-        "2. [Trascrizione Corretta & Revisionata](#2-trascrizione-corretta--revisionata)",
-        "3. [Trascrizione Grezza Originale](#3-trascrizione-grezza-originale)\n",
+        "## Indice dei Contenuti",
+        "1. [Rielaborato](#1-rielaborato)",
+        "2. [Trascrizione Fluida](#2-trascrizione-fluida)\n",
         "---\n",
-        "## 1. Dettaglio per Argomenti Trattati",
-        breakdown_text or "_Non ancora generato._",
+        "## 1. Rielaborato",
+        final_rielaborato or "_Non ancora generato._",
         "\n---\n",
-        "## 2. Trascrizione Corretta & Revisionata",
-        corrected_text or "_Non ancora generata._",
-        "\n---\n",
-        "## 3. Trascrizione Grezza Originale",
-        raw_text or "_Nessun testo grezzo._",
+        "## 2. Trascrizione Fluida",
+        fluent_text or "_Non ancora generata._",
         "\n"
     ]
     report_path.write_text("\n".join(unified_content), encoding="utf-8")
     saved_files["report_md"] = report_path
 
-    # 5. Archivio ZIP della sessione
+    # 4. Archivio ZIP della sessione
     zip_name = f"{prefix}.zip"
     zip_path = session_dir / zip_name
     with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
