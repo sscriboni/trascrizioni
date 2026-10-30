@@ -14,6 +14,7 @@ from gemini_service import (
     correct_transcription,
     generate_rielaborato,
     generate_topic_breakdown,
+    DEFAULT_RIELABORATO_RULES,
 )
 from export_utils import (
     save_transcription_session,
@@ -50,6 +51,8 @@ if "fluent_text" not in st.session_state:
     st.session_state.fluent_text = ""
 if "rielaborato_text" not in st.session_state:
     st.session_state.rielaborato_text = ""
+if "rielaborato_rules" not in st.session_state:
+    st.session_state.rielaborato_rules = DEFAULT_RIELABORATO_RULES
 # Alias retrocompatibilità
 if "breakdown_text" not in st.session_state:
     st.session_state.breakdown_text = ""
@@ -444,6 +447,21 @@ extra_context_notes = st.text_input(
     help="Inserisci parole chiave insolite, nomi propri, acronimi o l'argomento: Gemini li userà come riferimento per azzerare gli errori di trascrizione."
 )
 
+with st.expander("📝 Regole di creazione del Rielaborato (parametro personalizzabile)", expanded=False):
+    st.caption("Personalizza le direttive che Gemini applicherà per redigere il documento **Rielaborato** (stile, estensione, linguaggio, formattazione):")
+    rules_input_val = st.text_area(
+        "Regole di creazione applicate:",
+        value=st.session_state.get("rielaborato_rules", DEFAULT_RIELABORATO_RULES),
+        height=220,
+        help="Modifica queste regole per personalizzare lo stile di scrittura, l'estensione percentuale, il registro linguistico o i vincoli di formattazione."
+    )
+    col_reset_r, _ = st.columns([1.8, 3.2])
+    with col_reset_r:
+        if st.button("🔄 Ripristina regole predefinite"):
+            st.session_state.rielaborato_rules = DEFAULT_RIELABORATO_RULES
+            st.rerun()
+    st.session_state.rielaborato_rules = rules_input_val
+
 st.divider()
 
 # Controlli di esecuzione
@@ -462,7 +480,7 @@ with col_chk2:
     do_rielaborato = st.checkbox(
         "2. Rielaborato",
         value=True,
-        help="Genera l'elaborazione discorsiva e approfondita in prosa fluida per studenti delle superiori (senza elenchi puntati a catena, senza prima persona, senza oralità, con concetti chiave in grassetto)."
+        help="Genera l'elaborazione discorsiva e approfondita in prosa fluida mantenendo circa l'80% del volume originale per studenti delle superiori (senza elenchi puntati a catena, senza prima persona, senza oralità, con concetti chiave in grassetto)."
     )
 
 # ESECUZIONE DELLA PIPELINE
@@ -552,6 +570,7 @@ if start_btn:
                             model_name=gemini_model,
                             recording_type=effective_rec_type,
                             extra_context=effective_extra_context,
+                            creation_rules=st.session_state.get("rielaborato_rules", DEFAULT_RIELABORATO_RULES),
                             status_callback=lambda msg: status_container.write(msg),
                         )
                         st.session_state.rielaborato_text = rielab_res
@@ -571,6 +590,7 @@ if start_btn:
                     audio_date=audio_date_val,
                     audio_time=audio_time_val,
                     audio_parts=st.session_state.audio_parts,
+                    creation_rules=st.session_state.get("rielaborato_rules"),
                 )
                 st.session_state.saved_paths = {k: str(v) for k, v in saved.items()}
 
@@ -639,6 +659,17 @@ if st.session_state.fluent_text or st.session_state.get("rielaborato_text") or s
     with tab_rielaborato:
         rielab_text = st.session_state.get("rielaborato_text") or st.session_state.get("breakdown_text") or ""
         if rielab_text:
+            with st.expander("⚙️ Visualizza o modifica le regole prima di rigenerare", expanded=False):
+                tab_rules_val = st.text_area(
+                    "Regole di creazione applicate:",
+                    value=st.session_state.get("rielaborato_rules", DEFAULT_RIELABORATO_RULES),
+                    key="tab_rules_editor",
+                    height=180,
+                    help="Puoi modificare le regole direttamente qui e premere 'Rigenera Rielaborato' per ottenere una nuova versione personalizzata."
+                )
+                if tab_rules_val != st.session_state.get("rielaborato_rules"):
+                    st.session_state.rielaborato_rules = tab_rules_val
+
             col_b_act1, col_b_act2 = st.columns([1, 4])
             with col_b_act1:
                 st.download_button(
@@ -650,7 +681,7 @@ if st.session_state.fluent_text or st.session_state.get("rielaborato_text") or s
                 )
             with col_b_act2:
                 if st.button("🔄 Rigenera Rielaborato"):
-                    with st.spinner("Rigenerazione del rielaborato in corso..."):
+                    with st.spinner("Rigenerazione del rielaborato in corso con le regole configurate..."):
                         src = st.session_state.fluent_text or st.session_state.raw_text
                         st.session_state.rielaborato_text = generate_rielaborato(
                             text=src,
@@ -658,6 +689,7 @@ if st.session_state.fluent_text or st.session_state.get("rielaborato_text") or s
                             model_name=gemini_model,
                             recording_type=effective_rec_type,
                             extra_context=regen_context,
+                            creation_rules=st.session_state.get("rielaborato_rules", DEFAULT_RIELABORATO_RULES),
                         )
                         st.session_state.breakdown_text = st.session_state.rielaborato_text
                         st.rerun()

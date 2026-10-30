@@ -76,6 +76,7 @@ def save_transcription_session(
     audio_date: Optional[datetime.date] = None,
     audio_time: Optional[datetime.time] = None,
     audio_parts: Optional[list] = None,
+    creation_rules: Optional[str] = None,
 ) -> Dict[str, Path]:
     """
     Salva i file generati (Rielaborato, Trascrizione Fluida e Report Completo)
@@ -151,6 +152,13 @@ def save_transcription_session(
             + "\n"
         )
 
+    rules_section = ""
+    if creation_rules and creation_rules.strip():
+        rules_section = (
+            "\n<details>\n<summary><b>Regole di creazione applicate al Rielaborato</b></summary>\n\n"
+            f"```text\n{creation_rules.strip()}\n```\n</details>\n"
+        )
+
     unified_content = [
         f"# Report Studio Audio: {prefix}",
         f"- **File originale / Lezione:** {original_filename}",
@@ -159,6 +167,7 @@ def save_transcription_session(
         topic_info,
         date_info,
         parts_section,
+        rules_section,
         "---\n",
         "## Indice dei Contenuti",
         "1. [Rielaborato](#1-rielaborato)",

@@ -66,6 +66,14 @@ def generate_content_with_retry_and_fallback(
                     contents=contents,
                     config=config,
                 )
+                # Verifica diagnostica di eventuale troncamento per raggiungimento del limite token
+                if response.candidates:
+                    finish_reason = getattr(response.candidates[0], "finish_reason", None)
+                    finish_str = str(finish_reason).upper() if finish_reason else ""
+                    if "MAX_TOKENS" in finish_str and status_callback:
+                        status_callback(
+                            f"⚠️ Avviso: la generazione con {current_model} ha raggiunto il limite max_output_tokens ({config.max_output_tokens})."
+                        )
                 return (response.text or "").strip()
 
             except Exception as e:
@@ -200,73 +208,129 @@ def build_correction_instructions(recording_type: str = "Generale", extra_contex
     return build_faithful_correction_instructions(recording_type=recording_type, extra_context=extra_context)
 
 
-def build_rielaborato_instructions(recording_type: str = "Generale", extra_context: str = "") -> str:
+DEFAULT_RIELABORATO_RULES = (
+    "1. OBIETTIVO QUANTITATIVO (~80% DEL TESTO ORIGINALE): Mantieni circa l'80% del volume del testo originale, eliminando solo il 20% di ripetizioni, intercalari e disfluenze orali senza effettuare tagli concettuali drastici.\n"
+    "2. PROSA CONTINUA E DISCORSIVA (NO ELENCHI PUNTATI): Scrivi in prosa fluida e distesa, articolata in paragrafi narrativi e argomentativi ben sviluppati e collegati. Evita elenchi puntati o elenchi con trattini nel corpo della trattazione.\n"
+    "3. STILE IMPERSONALE / TERZA PERSONA: Rimuovi categoricamente ogni forma in prima persona singolare o plurale ('io', 'noi', 'nostro', ecc.).\n"
+    "4. RIMOZIONE DI ORALITÀ E FORMATO AUDIO: Elimina ogni riferimento al parlato, a registrazioni, file audio, lezioni d'aula o lavagne.\n"
+    "5. NESSUNA ALLOCUZIONE AL PUBBLICO: Rimuovi ogni vocativo o appello all'ascoltatore ('ragazzi', 'studenti', 'ascoltate', ecc.).\n"
+    "6. LINGUAGGIO DIDATTICO PER STUDENTI DELLE SCUOLE SUPERIORI: Registro chiaro, formativo, rigoroso e accessibile.\n"
+    "7. CONCETTI CHIAVE IN GRASSETTO: Evidenzia sistematicamente in **grassetto** tutti i concetti chiave, definizioni ed enunciati essenziali.\n"
+    "8. NESSUNA ICONA NEI TITOLI: Titoli e sottotitoli (#, ##, ###) composti esclusivamente da testo pulito, senza emoji né simboli grafici."
+)
+
+
+def build_rielaborato_instructions(
+    recording_type: str = "Generale",
+    extra_context: str = "",
+    creation_rules: Optional[str] = None,
+) -> str:
     """
-    Costruisce le istruzioni per il documento 'Rielaborato':
+    Costruisce le istruzioni generali per il documento 'Rielaborato' (testo breve / singolo blocco):
+    - Applica le regole di creazione (passate come parametro o predefinite).
+    - Mantenimento di circa l'80% del volume del testo di partenza (riduzione leggera del 20%).
     - Discorsività fluida, ricca e articolata in prosa continua (evitando elenchi puntati).
-    - Trattazione completa ed esaustiva dell'intero sviluppo del testo originale, senza tagli o riduzioni sommarie.
-    - Eliminazione rigorosa di:
-      1) elenchi puntati a catena (privilegiare periodi ampi, collegati e discorsivi);
-      2) tutte le espressioni in prima persona (singolare o plurale);
-      3) qualsiasi riferimento all'oralità, al parlato o al formato audio/registrazione;
-      4) ogni allocuzione diretta o vocativo al pubblico/ascoltatori;
-      5) qualsiasi icona o emoji nei titoli e sottotitoli.
-    - Evidenziazione sistematica dei concetti chiave in grassetto o sottolineato.
-    - Registro didattico chiaro, formativo e rigoroso per studenti delle scuole superiori.
+    - Trattazione distesa che preserva tutti i passaggi concettuali, ragionamenti ed esempi.
+    - Eliminazione di prima persona, oralità, allocuzioni al pubblico e icone nei titoli.
+    - Evidenziazione sistematica dei concetti chiave in grassetto.
     """
     context_block = build_context_block(recording_type=recording_type, extra_context=extra_context)
+    rules_text = (creation_rules or "").strip() or DEFAULT_RIELABORATO_RULES
 
     return (
         "Sei un docente esperto nella didattica e saggistica avanzata in lingua italiana.\n"
         "Il tuo compito è elaborare la trascrizione fornita producendo un documento approfondito, completo e altamente leggibile denominato 'RIELABORATO'.\n\n"
         f"{context_block}\n"
         "REGOLE RIGIDE E INDEROGABILI PER LA GENERAZIONE DEL RIELABORATO:\n\n"
-        "1. DISCORSIVITÀ FLUIDA ED EVITAMENTO DEGLI ELENCHI PUNTATI (REGOLA CRUCIALE):\n"
-        "   - ADOTTA UNA PROSA CONTINUA, FLUIDA E ARMONIOSA: sviluppa il testo mediante paragrafi narrativi e argomentativi ben articolati, con connettivi logici naturali (es. 'di conseguenza', 'inoltre', 'tale prospettiva evidenzia', 'al tempo stesso', 'sotto questo profilo').\n"
-        "   - EVITA GLI ELENCHI PUNTATI: NON spezzettare il discorso in lunghe liste con pallini o trattini. Il corpo del testo deve essere una trattazione discorsiva compiuta, scorrevole e piacevole da leggere.\n"
-        "   - Gli elenchi puntati sono ammessi solo ed esclusivamente, in forma brevissima, per i punti fermi o le domande finali di ripasso.\n\n"
-        "2. COMPLETEZZA E PROFONDITÀ (NESSUNA RIDUZIONE DEL TESTO):\n"
-        "   - NON riassumere frettolosamente e NON tagliare i contenuti.\n"
-        "   - Tratta in modo disteso e approfondito TUTTI i passaggi logici, le spiegazioni teoriche, le distinzioni concettuali, i riferimenti a testi/autori e gli esempi pratici presenti nell'originale, sviluppandoli in periodi completi e ricchi di sostanza.\n\n"
-        "3. RIMOZIONE TOTALE DELLA PRIMA PERSONA (SINGOLARE E PLURALE):\n"
-        "   - È SEVERAMENTE VIETATO l'uso della prima persona ('io', 'noi', 'mio', 'nostro', 'ho spiegato', 'abbiamo visto', 'andiamo a trattare', 'penso che').\n"
-        "   - Utilizza esclusivamente la forma impersonale ('si osserva che', 'emerge con evidenza', 'è opportuno evidenziare', 'l\\'analisi dimostra') o la terza persona riferita ai temi o all'autore trattato.\n\n"
-        "4. RIMOZIONE DI OGNI RIFERIMENTO ALL'ORALITÀ E AL FORMATO AUDIO:\n"
-        "   - Elimina qualsiasi accenno al fatto che il materiale provenga da un audio, una registrazione, una sbobinatura o una lezione parlata (es. NO 'nella registrazione', 'in questo audio', 'come avete sentito a voce', 'mentre parlo', 'facciamo una pausa', 'passiamo alla prossima slide', 'ieri abbiamo detto').\n"
-        "   - Il testo deve presentarsi come una solida trattazione scritta autonoma, rigorosa e compiuta.\n\n"
-        "5. RIMOZIONE DI TUTTE LE ALLOCUZIONI DIRETTE AL PUBBLICO:\n"
-        "   - Rimuovi categoricamente ogni vocativo o appello rivolto agli ascoltatori (es. NO 'ragazzi', 'cari studenti', 'ascoltate bene', 'come sapete voi', 'fate attenzione', 'vi ricordate').\n"
-        "   - Il tono deve essere costantemente autorevole, scientifico, pedagogico e privo di familiarità colloquiali.\n\n"
-        "6. LINGUAGGIO RIVOLTO AD UNO STUDENTE DELLE SCUOLE SUPERIORI:\n"
-        "   - Il registro linguistico deve essere chiaro, didattico, stimolante ed esaustivo, perfettamente calibrato per uno studente delle scuole superiori (14-19 anni).\n"
-        "   - I concetti complessi e i termini tecnici devono essere spiegati con precisione didattica ed evidenza logica all'interno del discorso, senza mai banalizzare i contenuti.\n\n"
-        "7. EVIDENZIAZIONE DEI CONCETTI CHIAVE (GRASSETTO O SOTTOLINEATO):\n"
-        "   - Metti sistematicamente in **grassetto** (es. **concetto cardine**, **definizione essenziale**) tutti i concetti chiave, i termini tecnici centrali, le formule, le leggi, gli eventi e gli autori fondamentali per facilitare lo studio e la memorizzazione visiva.\n\n"
-        "8. DIVIETO ASSOLUTO DI ICONE ED EMOJI NEI TITOLI E SOTTOTITOLI:\n"
-        "   - Non inserire MAI icone, simboli grafici o emoji nei titoli (niente icone come faccine, cartelle, frecce, simboli geometrici, ecc.).\n"
-        "   - Tutti i titoli e i sottotitoli (#, ##, ###) devono essere composti esclusivamente da testo pulito.\n\n"
+        f"{rules_text}\n\n"
         "STRUTTURA OBBLIGATORIA DEL DOCUMENTO (formato Markdown):\n\n"
         "# [Titolo Generale del Rielaborato / Argomento Centrale Trattato]\n\n"
         "## 1. Inquadramento Generale e Coordinate Concettuali\n"
         "Introduzione discorsiva in prosa (uno o due paragrafi completi) che definisce l'ambito di indagine, il contesto storico/teorico e gli obiettivi conoscitivi affrontati, senza elenchi puntati.\n\n"
         "## 2. Elaborazione Discorsiva e Approfondita dei Contenuti\n"
-        "È il corpo centrale del documento: una trattazione distesa, fluida e approfondita che ripercorre l'intero svolgimento del discorso originale senza omettere passaggi o dettagli.\n"
+        "È il corpo centrale del documento: una trattazione distesa, fluida e approfondita che ripercorre l'intero svolgimento del discorso originale secondo le regole di creazione fornite, senza omettere passaggi o dettagli.\n"
         "Articola la sezione in sottoparagrafi tematici ordinati (es. '### 2.1 [Primo Nucleo Concettuale]', '### 2.2 [Secondo Nucleo Concettuale]', ecc.) con titoli privi di icone.\n"
         "IMPORTANTE: Ogni sottoparagrafo deve essere sviluppato in PARAGRAFI DISCORSIVI CONTINUI, ricchi di argomentazioni, collegamenti logici, definizioni teoriche ed esempi spiegati per esteso, EVITANDO CATEGORICAMENTE gli elenchi puntati.\n\n"
-        "## 3. Approfondimento dei Nodi Teorici e Concettuali\n"
-        "Per ciascun concetto o teoria specifica affrontata, sviluppa un'analisi discorsiva articolata (in paragrafi di prosa, non liste):\n"
-        "### [Nome del Concetto Chiave / Teorema / Modulo]\n"
-        "Trattazione fluida che illustra il significato formale, lo sviluppo logico del principio e i risvolti applicativi o storici con i concetti chiave evidenziati in **grassetto**.\n\n"
-        "## 4. Sintesi per lo Studio e Domande di Comprensione\n"
+        "## 3. Sintesi per lo Studio e Domande di Comprensione\n"
         "Breve sezione conclusiva di riepilogo formativo:\n"
-        "- Concetti cardine da ricordare per lo studio.\n"
-        "- Domande di riflessione critica con relativa sintesi della risposta per verificare l'apprendimento."
+        "- Punti fermi concettuali da ricordare per lo studio.\n"
+        "- 4-6 domande aperte di riflessione critica con relativa sintesi della risposta per verificare l'apprendimento."
     )
 
 
-def build_breakdown_instructions(recording_type: str = "Generale", extra_context: str = "") -> str:
+def build_rielaborato_intro_instructions(
+    recording_type: str = "Generale",
+    extra_context: str = "",
+    creation_rules: Optional[str] = None,
+) -> str:
+    """Istruzioni per Titolo Generale e Inquadramento Iniziale."""
+    context_block = build_context_block(recording_type=recording_type, extra_context=extra_context)
+    rules_note = f"\nREGOLE GENERALI DI RIFERIMENTO:\n{creation_rules.strip()}\n" if (creation_rules and creation_rules.strip()) else ""
+    return (
+        "Sei un docente esperto nella didattica in lingua italiana.\n"
+        "Il tuo compito è definire il Titolo Generale e la sezione iniziale '## 1. Inquadramento Generale e Coordinate Concettuali' per il documento 'RIELABORATO'.\n\n"
+        f"{context_block}\n"
+        f"{rules_note}\n"
+        "REGOLE TASSATIVE PER L'INTRODUZIONE:\n"
+        "1. Restituisci esclusivamente il Titolo Generale (# [Titolo della Lezione o Argomento]) e la sezione '## 1. Inquadramento Generale e Coordinate Concettuali'.\n"
+        "2. L'inquadramento deve essere composto da 2-3 periodi discorsivi in prosa chiara e rigorosa per studenti delle superiori, senza elenchi puntati.\n"
+        "3. Nessuna espressione in prima persona, nessun riferimento a registrazioni o audio, nessuna allocuzione al pubblico.\n"
+        "4. Concetti chiave in **grassetto**.\n"
+        "5. NESSUNA icona o emoji nei titoli (solo testo pulito)."
+    )
+
+
+def build_rielaborato_chunk_instructions(
+    recording_type: str = "Generale",
+    extra_context: str = "",
+    creation_rules: Optional[str] = None,
+) -> str:
+    """
+    Istruzioni per la rielaborazione discorsiva di singoli blocchi basate sulle regole di creazione parametrizzate.
+    """
+    context_block = build_context_block(recording_type=recording_type, extra_context=extra_context)
+    rules_text = (creation_rules or "").strip() or DEFAULT_RIELABORATO_RULES
+    return (
+        "Sei un docente e saggista esperto nella didattica avanzata in lingua italiana.\n"
+        "Il tuo compito è redigere una parte della sezione centrale '## 2. Elaborazione Discorsiva e Approfondita dei Contenuti' del documento 'RIELABORATO'.\n\n"
+        f"{context_block}\n"
+        "REGOLE DI CREAZIONE DA APPLICARE RIGOROSAMENTE:\n\n"
+        f"{rules_text}\n\n"
+        "INDICAZIONI AGGIUNTIVE DI FORMATTAZIONE:\n"
+        "- Scrivi esclusivamente in prosa continua articolata in paragrafi ben collegati, evitando elenchi puntati a catena nel corpo del testo.\n"
+        "- Intitola questa trattazione con un sottotitolo pulito di terzo livello (es. '### 2.X [Titolo del Nucleo Concettuale]'), senza emoji o icone grafiche."
+    )
+
+
+def build_rielaborato_notes_instructions(
+    recording_type: str = "Generale",
+    extra_context: str = "",
+    creation_rules: Optional[str] = None,
+) -> str:
+    """Istruzioni per le Note Finali (Sintesi per lo Studio e Domande di Comprensione)."""
+    context_block = build_context_block(recording_type=recording_type, extra_context=extra_context)
+    rules_note = f"\nREGOLE GENERALI DI RIFERIMENTO:\n{creation_rules.strip()}\n" if (creation_rules and creation_rules.strip()) else ""
+    return (
+        "Sei un docente esperto nella didattica in lingua italiana.\n"
+        "Il tuo compito è redigere la sezione finale '## 3. Sintesi per lo Studio e Domande di Comprensione' del documento 'RIELABORATO'.\n\n"
+        f"{context_block}\n"
+        f"{rules_note}\n"
+        "REGOLE:\n"
+        "1. Titolo della sezione: '## 3. Sintesi per lo Studio e Domande di Comprensione' (senza emoji o icone).\n"
+        "2. Sintetizza i punti fermi concettuali essenziali emersi dall'intera trattazione in una breve lista concisa (punti chiave per lo studio).\n"
+        "3. Formula 4-6 domande aperte di riflessione critica con sintetica risposta-guida per verificare l'apprendimento dello studente.\n"
+        "4. Concetti chiave in **grassetto**.\n"
+        "5. Nessuna prima persona, nessun riferimento all'oralità o ad audio/registrazioni."
+    )
+
+
+def build_breakdown_instructions(
+    recording_type: str = "Generale",
+    extra_context: str = "",
+    creation_rules: Optional[str] = None,
+) -> str:
     """Retrocompatibilità: mappa sulle istruzioni del Rielaborato."""
-    return build_rielaborato_instructions(recording_type=recording_type, extra_context=extra_context)
+    return build_rielaborato_instructions(recording_type=recording_type, extra_context=extra_context, creation_rules=creation_rules)
 
 
 def split_text_into_chunks(text: str, max_chars: int = 7000) -> list[str]:
@@ -478,13 +542,17 @@ def generate_rielaborato(
     model_name: str = "gemini-flash-lite-latest",
     recording_type: str = "Generale",
     extra_context: str = "",
+    creation_rules: Optional[str] = None,
     status_callback: Optional[Callable[[str], None]] = None,
 ) -> str:
     """
-    Genera il documento 'Rielaborato': include il saggio critico organico e la scomposizione analitica
-    dei concetti con linguaggio calibrato per studenti delle scuole superiori, privo di prima persona,
-    privo di oralità e allocuzioni dirette al pubblico, con i concetti chiave evidenziati in grassetto.
+    Genera il documento 'Rielaborato' applicando le regole di creazione (personalizzabili o predefinite),
+    in prosa discorsiva fluida (senza elenchi puntati a catena), privo di prima persona, privo di oralità
+    e con concetti chiave evidenziati in grassetto.
+    Per testi lunghi, suddivide in blocchi per garantire che ciascuna porzione sia sviluppata
+    proporzionalmente secondo le regole (mantenimento target ~80% dell'originale).
     """
+    import re
     from google import genai
     from google.genai import types
 
@@ -492,36 +560,166 @@ def generate_rielaborato(
     if not resolved_key:
         raise ValueError("Chiave API di Gemini non configurata. Inseriscila nella barra laterale o nel file .env.")
 
+    effective_rules = (creation_rules or "").strip() or DEFAULT_RIELABORATO_RULES
+
+    # Calcolo orientativo del ratio di parole target se specificato nelle regole (default 80%)
+    pct_match = re.search(r'(\d{1,2})%', effective_rules)
+    pct_ratio = float(pct_match.group(1)) / 100.0 if pct_match else 0.8
+    pct_ratio = max(0.2, min(1.0, pct_ratio))
+
     client = genai.Client(api_key=resolved_key)
-    system_instruction = build_rielaborato_instructions(recording_type=recording_type, extra_context=extra_context)
-    prompt = (
-        "Ecco la trascrizione fluida da rielaborare integralmente nel documento 'Rielaborato':\n\n"
-        f"---\n{text}\n---\n\n"
-        "REGOLE CRITICHE E TASSATIVE:\n"
-        "1. PROSA DISCORSIVA E FLUIDA (EVITA ELENCHI PUNTATI): non frammentare il testo in liste con pallini o elenchi puntati a raffica. Sviluppa una trattazione in prosa continua, scorrevole e distesa, strutturata in paragrafi ampi e logicamente collegati.\n"
-        "2. COMPLETEZZA E PROFONDITÀ (NESSUNA RIDUZIONE): non riassumere o tagliare. Sviluppa in forma discorsiva approfondita TUTTI i passaggi concettuali, ragionamenti, distinzioni, riferimenti ad autori/testi ed esempi dell'originale.\n"
-        "3. NESSUNA PRIMA PERSONA: usa rigorosamente stile impersonale o terza persona (vietati 'io', 'noi', 'mio', 'nostro').\n"
-        "4. NESSUN RIFERIMENTO ALL'ORALITÀ O ALL'AUDIO: elimina qualsiasi accenno a registrazione, parlato, lezioni orali o contesto d'aula.\n"
-        "5. NESSUNA ALLOCUZIONE AL PUBBLICO: elimina 'ragazzi', 'voi', 'ascoltate', 'ricordate' o simili.\n"
-        "6. LINGUAGGIO DIDATTICO PER STUDENTI DELLE SUPERIORI: chiaro, formativo, rigoroso e accessibile.\n"
-        "7. CONCETTI CHIAVE IN GRASSETTO: evidenzia sistematicamente in **grassetto** tutti i concetti chiave, definizioni ed enunciati essenziali all'interno della prosa.\n"
-        "8. NESSUNA ICONA O EMOJI NEI TITOLI: tutti i titoli e sottotitoli (#, ##, ###) devono contenere solo testo pulito senza simboli grafici.\n"
-        "9. STRUTTURA: Inquadramento Generale, Elaborazione Discorsiva e Approfondita dei Contenuti, Approfondimento dei Nodi Teorici, Sintesi per lo Studio e Domande di Comprensione."
+    chunks = split_text_into_chunks(text, max_chars=7500)
+    total_chunks = len(chunks)
+
+    # Caso 1: Testo breve (<= 7500 caratteri) -> elaborazione singola
+    if total_chunks <= 1:
+        if status_callback:
+            status_callback("Redazione Rielaborato in prosa discorsiva...")
+
+        system_instruction = build_rielaborato_instructions(
+            recording_type=recording_type,
+            extra_context=extra_context,
+            creation_rules=effective_rules,
+        )
+        prompt = (
+            "Ecco la trascrizione fluida da rielaborare integralmente nel documento 'Rielaborato':\n\n"
+            f"---\n{text}\n---\n\n"
+            "REGOLE APPLICATE PER IL RIELABORATO:\n"
+            f"{effective_rules}\n\n"
+            "STRUTTURA OBBLIGATORIA:\n"
+            "# [Titolo Generale]\n"
+            "## 1. Inquadramento Generale e Coordinate Concettuali\n"
+            "## 2. Elaborazione Discorsiva e Approfondita dei Contenuti\n"
+            "## 3. Sintesi per lo Studio e Domande di Comprensione"
+        )
+
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=0.25,
+            max_output_tokens=8192,
+        )
+
+        return generate_content_with_retry_and_fallback(
+            client=client,
+            primary_model=model_name,
+            contents=prompt,
+            config=config,
+            status_callback=status_callback,
+        )
+
+    # Caso 2: Testo lungo (multi-blocco) -> garantisce mantenimento proporzionale per ogni sezione
+    if status_callback:
+        status_callback(f"Inquadramento generale del rielaborato ({total_chunks} parti da elaborare)...")
+
+    # Passo 1: Titolo e Inquadramento Iniziale
+    intro_instruction = build_rielaborato_intro_instructions(
+        recording_type=recording_type,
+        extra_context=extra_context,
+        creation_rules=effective_rules,
+    )
+    intro_config = types.GenerateContentConfig(
+        system_instruction=intro_instruction,
+        temperature=0.25,
+        max_output_tokens=2048,
+    )
+    intro_prompt = (
+        "Ecco l'inizio della lezione/registrazione da cui estrarre il Titolo Generale e l'Inquadramento iniziale:\n\n"
+        f"---\n{chunks[0][:3500]}\n---\n\n"
+        "Restituisci esclusivamente il Titolo (# [Titolo]) e la sezione '## 1. Inquadramento Generale e Coordinate Concettuali' (in prosa discorsiva, senza elenchi puntati e senza icone nei titoli)."
+    )
+    intro_res = generate_content_with_retry_and_fallback(
+        client=client,
+        primary_model=model_name,
+        contents=intro_prompt,
+        config=intro_config,
+        status_callback=status_callback,
     )
 
-    config = types.GenerateContentConfig(
-        system_instruction=system_instruction,
+    # Passo 2: Elaborazione Discorsiva di ciascun blocco
+    chunk_instruction = build_rielaborato_chunk_instructions(
+        recording_type=recording_type,
+        extra_context=extra_context,
+        creation_rules=effective_rules,
+    )
+    chunk_config = types.GenerateContentConfig(
+        system_instruction=chunk_instruction,
         temperature=0.25,
         max_output_tokens=8192,
     )
+    elaborated_parts = []
 
-    return generate_content_with_retry_and_fallback(
+    for idx, chunk in enumerate(chunks, start=1):
+        target_words = max(200, int(len(chunk.split()) * pct_ratio))
+        if status_callback:
+            status_callback(f"📖 Rielaborazione discorsiva parte {idx}/{total_chunks} (target orientativo ~{target_words} parole)...")
+
+        chunk_prompt = (
+            f"Ecco la parte {idx} di {total_chunks} della trascrizione da elaborare in prosa discorsiva fluida:\n\n"
+            f"---\n{chunk}\n---\n\n"
+            f"IMPORTANTE: Applica rigorosamente le regole di creazione indicate (estensione orientativa target: circa {target_words} parole).\n"
+            "Sviluppa in modo ampio, ricco e continuo TUTTI i concetti, teorie ed esempi senza elenchi puntati.\n"
+            f"Intitola questa parte con un sottotitolo di terzo livello pulito: '### 2.{idx} [Nome Nucleo Concettuale]'."
+        )
+
+        part_res = generate_content_with_retry_and_fallback(
+            client=client,
+            primary_model=model_name,
+            contents=chunk_prompt,
+            config=chunk_config,
+            status_callback=status_callback,
+        )
+
+        if part_res:
+            clean_part = part_res.strip()
+            # Pulisci eventuali intestazioni H1 o H2 duplicate
+            clean_part = re.sub(r'^(?:#\s+[^\n]+\n+)?(?:##\s+[^\n]+\n+)?', '', clean_part).strip()
+            if not clean_part.startswith("###"):
+                clean_part = f"### 2.{idx} Trattazione Approfondita Parte {idx}\n\n{clean_part}"
+            elaborated_parts.append(clean_part)
+
+    joined_parts = "\n\n".join(elaborated_parts)
+
+    # Passo 3: Sintesi e Domande per lo Studio (basata sull'intera trattazione rielaborata)
+    if status_callback:
+        status_callback("Redazione note finali (Sintesi per lo studio e domande guida sull'intero testo)...")
+
+    notes_instruction = build_rielaborato_notes_instructions(
+        recording_type=recording_type,
+        extra_context=extra_context,
+        creation_rules=effective_rules,
+    )
+    notes_config = types.GenerateContentConfig(
+        system_instruction=notes_instruction,
+        temperature=0.25,
+        max_output_tokens=3000,
+    )
+    # Forniamo l'intera trattazione rielaborata per garantire una copertura al 100% di tutti i punti
+    notes_prompt = (
+        "Ecco il testo completo della trattazione approfondita:\n\n"
+        f"---\n{joined_parts}\n---\n\n"
+        "Redigi la sezione finale '## 3. Sintesi per lo Studio e Domande di Comprensione' (senza icone nei titoli), coprendo tutti i concetti emersi nell'intera trattazione."
+    )
+    notes_res = generate_content_with_retry_and_fallback(
         client=client,
         primary_model=model_name,
-        contents=prompt,
-        config=config,
+        contents=notes_prompt,
+        config=notes_config,
         status_callback=status_callback,
     )
+
+    clean_intro = intro_res.strip()
+    clean_notes = notes_res.strip()
+    if not clean_notes.startswith("##"):
+        clean_notes = f"## 3. Sintesi per lo Studio e Domande di Comprensione\n\n{clean_notes}"
+
+    full_document = (
+        f"{clean_intro}\n\n"
+        "## 2. Elaborazione Discorsiva e Approfondita dei Contenuti\n\n"
+        f"{joined_parts}\n\n"
+        f"{clean_notes}"
+    )
+
+    return full_document.strip()
 
 
 def generate_topic_breakdown(
@@ -530,6 +728,7 @@ def generate_topic_breakdown(
     model_name: str = "gemini-flash-lite-latest",
     recording_type: str = "Generale",
     extra_context: str = "",
+    creation_rules: Optional[str] = None,
     status_callback: Optional[Callable[[str], None]] = None,
 ) -> str:
     """Retrocompatibilità: mappa direttamente su generate_rielaborato."""
@@ -539,5 +738,6 @@ def generate_topic_breakdown(
         model_name=model_name,
         recording_type=recording_type,
         extra_context=extra_context,
+        creation_rules=creation_rules,
         status_callback=status_callback,
     )
