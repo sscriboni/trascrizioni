@@ -139,11 +139,19 @@ def build_context_block(recording_type: str = "Generale", extra_context: str = "
             "- Mantieni un tono professionale e aziendale, evidenziando chiaramente chi dice cosa durante la discussione se esplicitato.\n"
         )
     elif "intervista" in rec_lower or "podcast" in rec_lower:
-        type_context = (
-            "CONTESTO SPECIFICO: INTERVISTA / PODCAST.\n"
-            "- Distingui chiaramente l'intervistatore dall'intervistato/ospite.\n"
-            "- Preserva la spontaneità e lo stile espressivo degli interlocutori, rimuovendo solo le disfluenze involontarie.\n"
-        )
+        if "informatica" in rec_lower or "software" in rec_lower or "tech" in rec_lower or "programmazion" in rec_lower:
+            type_context = (
+                "CONTESTO SPECIFICO: PODCAST DI INFORMATICA E TECNOLOGIA (TECH DEEP-DIVE).\n"
+                "- Presta la massima attenzione al lessico specialistico informatico, nomi di linguaggi di programmazione, librerie, framework, pattern architetturali (microservizi, monolith, event-driven), protocolli (HTTP, gRPC, WebSocket), database (SQL, NoSQL), cloud provider (GCP, AWS, Azure), container e DevOps (Docker, Kubernetes, CI/CD).\n"
+                "- Rispetta scrupolosamente i termini tecnici in lingua inglese consolidati nel settore informatico (evita traduzioni forzate di parole come pipeline, deploy, runtime, latency, repository, commit, frontend, backend, multithreading).\n"
+                "- Riconosci con precisione acronimi tecnici, figure di rilievo e progetti open source citati.\n"
+            )
+        else:
+            type_context = (
+                "CONTESTO SPECIFICO: INTERVISTA / PODCAST.\n"
+                "- Distingui chiaramente l'intervistatore dall'intervistato/ospite.\n"
+                "- Preserva la spontaneità e lo stile espressivo degli interlocutori, rimuovendo solo le disfluenze involontarie.\n"
+            )
     elif "seminario" in rec_lower or "conferenza" in rec_lower:
         type_context = (
             "CONTESTO SPECIFICO: SEMINARIO / CONFERENZA / SPEECH.\n"
@@ -218,6 +226,34 @@ DEFAULT_RIELABORATO_RULES = (
     "7. CONCETTI CHIAVE IN GRASSETTO: Evidenzia sistematicamente in **grassetto** tutti i concetti chiave, definizioni ed enunciati essenziali.\n"
     "8. NESSUNA ICONA NEI TITOLI: Titoli e sottotitoli (#, ##, ###) composti esclusivamente da testo pulito, senza emoji né simboli grafici."
 )
+
+PODCAST_INFORMATICA_RIELABORATO_RULES = (
+    "1. OBIETTIVO QUANTITATIVO E DENSITÀ TECNICA (~80% DEL TESTO ORIGINALE):\n"
+    "   - Mantieni circa l'80% del volume del testo di partenza, eliminando esclusivamente il 20% costituito da saluti, convenevoli da podcast, ringraziamenti, aneddoti marginali, sponsorizzazioni e divagazioni colloquiali.\n"
+    "   - Sviluppa in modo ampio, continuo e approfondito tutti i ragionamenti architetturali, i confronti tecnologici, i pro/contro analizzati e i casi d'uso concreti esposti nella puntata.\n\n"
+    "2. PROSA CONTINUA, FLUIDA E TECNICO-DIVULGATIVA (NO ELENCHI PUNTATI A CATENA):\n"
+    "   - Trasforma la conversazione orale spontanea in una solida trattazione saggistica/tecnica in prosa fluida e ben articolata, strutturata in paragrafi ampi collegati da nessi logici rigorosi.\n"
+    "   - Evita categoricamente di ridurre il discorso a mere liste con pallini o schemi a trattini nel corpo del testo.\n\n"
+    "3. STILE IMPERSONALE O TERZA PERSONA (RIMOZIONE DELLA PRIMA PERSONA E DEL DIALOGO PODCAST):\n"
+    "   - Rimuovi rigorosamente qualsiasi forma in prima persona singolare o plurale ('io penso', 'secondo me', 'nella nostra azienda facciamo', 'vi racconto').\n"
+    "   - Riconduci le affermazioni dei partecipanti a principi architetturali oggettivi o a posizioni motivate degli specialisti ('si evidenzia che', 'nell\\'ingegneria del software emerge', 'gli esperti sottolineano').\n\n"
+    "4. RIMOZIONE DI ORALITÀ, VOCATIVI E ALLOCUZIONI AL PUBBLICO:\n"
+    "   - Elimina qualsiasi richiamo all'ascolto o alla trasmissione audio ('benvenuti a questa puntata', 'fateci sapere nei commenti', 'chi ci ascolta', 'come sapete voi', 'ascoltate bene').\n"
+    "   - Il documento deve presentarsi come un saggio tecnico o un articolo di alta divulgazione informatica autonomo e compiuto.\n\n"
+    "5. PRECISIONE DEL LESSICO INFORMATICO E FORMATTAZIONE INLINE CODE:\n"
+    "   - Preserva con precisione i termini tecnici anglofoni consolidati del settore (es. `API`, `framework`, `runtime`, `multithreading`, `microservizi`, `latency`, `garbage collector`, `deploy`, `database`, `query`, `cloud native`, `container`).\n"
+    "   - Utilizza la formattazione monospazio (backtick `...`) per nomi di linguaggi, comandi shell, funzioni, variabili, configurazioni, librerie, tool o protocolli menzionati (es. `Python`, `git push`, `Docker`, `Kubernetes`, `gRPC`).\n"
+    "   - Quando un acronimo centrale viene introdotto per la prima volta, esplicitalo in modo chiaro (es. **API** - *Application Programming Interface*, **CI/CD** - *Continuous Integration / Continuous Deployment*).\n\n"
+    "6. EVIDENZIAZIONE DEI CONCETTI CHIAVE IN GRASSETTO:\n"
+    "   - Metti sistematicamente in **grassetto** (es. **pattern architetturale**, **consistenza eventuale**, **complessità computazionale**) tutti i concetti chiave, i principi di design e le tecnologie cardine per facilitare lo studio e la consultazione visiva.\n\n"
+    "7. TITOLI PULITI SENZA ICONE ED EMOJI:\n"
+    "   - Tutti i titoli e sottotitoli (#, ##, ###) devono essere privi di icone grafiche ed emoji, formulati in stile tecnico pulito ed elegante."
+)
+
+RIELABORATO_RULE_PRESETS = {
+    "🎓 Didattico / Generale (Scuole Superiori)": DEFAULT_RIELABORATO_RULES,
+    "🎙️💻 Podcast di Informatica & Tecnologia": PODCAST_INFORMATICA_RIELABORATO_RULES,
+}
 
 
 def build_rielaborato_instructions(

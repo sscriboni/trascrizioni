@@ -15,6 +15,8 @@ from gemini_service import (
     generate_rielaborato,
     generate_topic_breakdown,
     DEFAULT_RIELABORATO_RULES,
+    PODCAST_INFORMATICA_RIELABORATO_RULES,
+    RIELABORATO_RULE_PRESETS,
 )
 from export_utils import (
     save_transcription_session,
@@ -422,6 +424,7 @@ with col_tipo:
             "🎓 Lezione universitaria / Didattica",
             "💼 Riunione di lavoro / Meeting aziendale",
             "🎙️ Intervista / Podcast",
+            "🎙️💻 Podcast di Informatica / Tech",
             "🏛️ Seminario / Conferenza / Speech",
             "📝 Generale / Nota vocale",
             "✏️ Altro (personalizzato)",
@@ -449,15 +452,31 @@ extra_context_notes = st.text_input(
 
 with st.expander("📝 Regole di creazione del Rielaborato (parametro personalizzabile)", expanded=False):
     st.caption("Personalizza le direttive che Gemini applicherà per redigere il documento **Rielaborato** (stile, estensione, linguaggio, formattazione):")
+    
+    col_preset, col_apply = st.columns([3, 1.5])
+    with col_preset:
+        preset_choice = st.selectbox(
+            "Carica un profilo di regole preconfigurato:",
+            options=list(RIELABORATO_RULE_PRESETS.keys()),
+            index=1 if "Informatica" in rec_type_choice else 0,
+            key="preset_rules_selector"
+        )
+    with col_apply:
+        st.write("")
+        st.write("")
+        if st.button("📥 Carica Profilo", use_container_width=True):
+            st.session_state.rielaborato_rules = RIELABORATO_RULE_PRESETS[preset_choice]
+            st.rerun()
+
     rules_input_val = st.text_area(
         "Regole di creazione applicate:",
         value=st.session_state.get("rielaborato_rules", DEFAULT_RIELABORATO_RULES),
         height=220,
         help="Modifica queste regole per personalizzare lo stile di scrittura, l'estensione percentuale, il registro linguistico o i vincoli di formattazione."
     )
-    col_reset_r, _ = st.columns([1.8, 3.2])
+    col_reset_r, _ = st.columns([2.2, 2.8])
     with col_reset_r:
-        if st.button("🔄 Ripristina regole predefinite"):
+        if st.button("🔄 Ripristina profilo Didattico predefinito"):
             st.session_state.rielaborato_rules = DEFAULT_RIELABORATO_RULES
             st.rerun()
     st.session_state.rielaborato_rules = rules_input_val
@@ -660,6 +679,23 @@ if st.session_state.fluent_text or st.session_state.get("rielaborato_text") or s
         rielab_text = st.session_state.get("rielaborato_text") or st.session_state.get("breakdown_text") or ""
         if rielab_text:
             with st.expander("⚙️ Visualizza o modifica le regole prima di rigenerare", expanded=False):
+                col_tab_preset, col_tab_apply = st.columns([3, 1.5])
+                with col_tab_preset:
+                    tab_selected_preset = st.selectbox(
+                        "Carica un profilo di regole:",
+                        options=list(RIELABORATO_RULE_PRESETS.keys()),
+                        index=1 if "Informatica" in effective_rec_type else 0,
+                        key="tab_preset_rules_selector"
+                    )
+                with col_tab_apply:
+                    st.write("")
+                    st.write("")
+                    if st.button("📥 Applica Profilo", key="btn_apply_tab_preset", use_container_width=True):
+                        st.session_state.rielaborato_rules = RIELABORATO_RULE_PRESETS[tab_selected_preset]
+                        if "tab_rules_editor" in st.session_state:
+                            st.session_state.tab_rules_editor = RIELABORATO_RULE_PRESETS[tab_selected_preset]
+                        st.rerun()
+
                 tab_rules_val = st.text_area(
                     "Regole di creazione applicate:",
                     value=st.session_state.get("rielaborato_rules", DEFAULT_RIELABORATO_RULES),
