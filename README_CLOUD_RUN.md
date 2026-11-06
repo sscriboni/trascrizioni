@@ -69,6 +69,21 @@ Puoi inserire la chiave API direttamente nella barra laterale dell'applicazione 
 
 ---
 
+## 💾 Persistenza dei Parametri e Profili di Rielaborazione
+
+Per evitare la perdita delle personalizzazioni alle regole e ai profili di rielaborazione ad ogni aggiornamento o spegnimento del container:
+
+1. **Sincronizzazione automatica su Google Cloud Storage:**
+   Gli script di deploy (`deploy_cloud_run.bat` e `deploy_cloud_run.sh`) creano e collegano automaticamente un bucket GCS dedicato (`trascrizioni-511306-config`) impostando la variabile d'ambiente `GCS_CONFIG_BUCKET`.
+   Ogni volta che salvi o modifichi un profilo dall'interfaccia web, il file `rules_presets.json` viene salvato direttamente nel bucket Cloud Storage, rimanendo intatto ad ogni successivo deploy o riavvio.
+
+2. **Esportazione & Importazione JSON dalla Dashboard:**
+   Nel tab **"⚙️ Regole di Trascrizione & Rielaborato" > "💾 Backup & Persistenza Cloud"** puoi:
+   - Scaricare in qualsiasi momento il backup di `rules_presets.json` sul tuo computer con il pulsante **"📥 Scarica rules_presets.json"**.
+   - Caricare e applicare un file di regole precedentemente salvato con **"📤 Importa Configurazione"**.
+
+---
+
 ## ⚙️ Spiegazione dei Parametri Cloud Run
 
 * `--memory 4Gi`: Fornisce 4 GB di RAM, necessari per il caricamento dei modelli Whisper e la manipolazione di file audio/video lunghi.

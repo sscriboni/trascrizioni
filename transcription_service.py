@@ -164,20 +164,149 @@ def prepare_media_for_gemini(file_path: str, progress_callback: Optional[Callabl
     return upload_path, mime_type, temp_file
 
 
+from audio_utils import (
+    get_media_duration,
+    format_seconds,
+    split_audio_into_chunks,
+    adjust_block_timestamps,
+)
+
+
+def _transcribe_single_gemini_file(
+    client,
+    upload_path: str,
+    mime_type: str,
+    model_name: str,
+    recording_type: str = "Generale",
+    extra_context: str = "",
+    chunk_info: Optional[Dict] = None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+    prog_start: float = 0.1,
+    prog_end: float = 0.9,
+) -> str:
+    """
+    Carica un singolo file audio su Gemini File API ed esegue la trascrizione integrale verbatim.
+    """
+    from google.genai import types
+
+    uploaded_file = None
+    try:
+        file_mb = Path(upload_path).stat().st_size / (1024 * 1024)
+        c_label = ""
+        if chunk_info and chunk_info.get("total_chunks", 1) > 1:
+            c_label = f" [Segmento {chunk_info['chunk_index']}/{chunk_info['total_chunks']}: {chunk_info['start_time_str']} - {chunk_info['end_time_str']}]"
+
+        if progress_callback:
+            progress_callback(prog_start, f"Caricamento cloud{c_label} ({file_mb:.1f} MB, {mime_type})...")
+
+        upload_config = types.UploadFileConfig(mime_type=mime_type)
+        uploaded_file = client.files.upload(file=upload_path, config=upload_config)
+
+        if progress_callback:
+            prog_poll = prog_start + (prog_end - prog_start) * 0.25
+            progress_callback(prog_poll, f"File caricato! Verifica disponibilità Gemini{c_label}...")
+
+        retries = 0
+        max_retries = 90
+        while uploaded_file.state.name == "PROCESSING" and retries < max_retries:
+            time.sleep(2)
+            uploaded_file = client.files.get(name=uploaded_file.name)
+            retries += 1
+            if progress_callback:
+                prog_now = min(prog_end - 0.1, prog_poll + (retries / max_retries) * 0.2)
+                progress_callback(prog_now, f"Elaborazione cloud{c_label} ({retries * 2}s)...")
+
+        if uploaded_file.state.name != "ACTIVE":
+            err_details = getattr(uploaded_file, "error", None)
+            raise RuntimeError(
+                f"Elaborazione del file fallita su Gemini (stato: {uploaded_file.state.name}). "
+                f"Dettaglio: {err_details or 'Formato non supportato o errore cloud.'}"
+            )
+
+        if progress_callback:
+            prog_gen = prog_start + (prog_end - prog_start) * 0.55
+            progress_callback(prog_gen, f"Generazione trascrizione integrale con {model_name}{c_label}...")
+
+        context_str = f"Tipologia registrazione: {recording_type}."
+        if extra_context and extra_context.strip():
+            context_str += f" Note di contesto e termini specifici: {extra_context.strip()}."
+
+        time_guideline = ""
+        if chunk_info and chunk_info.get("total_chunks", 1) > 1:
+            time_guideline = (
+                f"Questa registrazione costituisce il Segmento {chunk_info['chunk_index']} di {chunk_info['total_chunks']} "
+                f"della registrazione complessiva (intervallo temporale: da {chunk_info['start_time_str']} a {chunk_info['end_time_str']}).\n"
+            )
+
+        prompt = (
+            f"Ascolta con la massima attenzione questo file audio in lingua italiana ({context_str}) ed esegui una trascrizione integrale, "
+            "accurata e fedele parola per parola (verbatim).\n"
+            f"{time_guideline}"
+            "REGOLE:\n"
+            "1. Riporta ogni frase detta fedelmente, senza riassumere e senza omettere nulla.\n"
+            "2. Includi i timestamp temporali orientativi nel formato [HH:MM:SS] o [MM:SS] ad ogni cambio di battuta o paragrafo.\n"
+            "3. Se ci sono più interlocutori, distingui i turni di parola quando possibile (es. Interlocutore 1, Interlocutore 2)."
+        )
+
+        gen_config = types.GenerateContentConfig(
+            max_output_tokens=8192,
+            temperature=0.1,
+        )
+
+        raw_text = ""
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[uploaded_file, prompt],
+                    config=gen_config,
+                )
+                raw_text = response.text or ""
+                if response.candidates:
+                    finish_reason = getattr(response.candidates[0], "finish_reason", None)
+                    if "MAX_TOKENS" in str(finish_reason).upper() and progress_callback:
+                        progress_callback(prog_end, f"⚠️ Avviso: il segmento ha raggiunto il limite max_output_tokens.")
+                break
+            except Exception as e:
+                err_s = str(e)
+                if ("503" in err_s or "UNAVAILABLE" in err_s or "429" in err_s) and attempt < 2:
+                    wait_s = (attempt + 1) * 3
+                    if progress_callback:
+                        progress_callback(prog_start, f"Server Gemini occupato (503). Nuovo tentativo tra {wait_s}s...")
+                    time.sleep(wait_s)
+                else:
+                    raise e
+
+        # Riallinea i timestamp al tempo globale della lezione se questo è un segmento successivo al primo
+        if chunk_info and chunk_info.get("start_seconds", 0.0) > 0:
+            raw_text = adjust_block_timestamps(raw_text, chunk_info["start_seconds"])
+
+        return raw_text.strip()
+
+    finally:
+        if uploaded_file:
+            try:
+                client.files.delete(name=uploaded_file.name)
+            except Exception:
+                pass
+
+
 def transcribe_gemini_audio(
     file_path: str,
     api_key: Optional[str] = None,
     model_name: str = "gemini-flash-lite-latest",
     recording_type: str = "Generale",
     extra_context: str = "",
+    max_chunk_duration_sec: float = 1800.0,
     progress_callback: Optional[Callable[[float, str], None]] = None
 ) -> Tuple[str, str, List[Dict]]:
     """
     Trascrive un file audio utilizzando Google Gemini Audio API (tramite File API).
-    Ottimo per file lunghi (~1 ora) con altissima velocità (1-2 minuti).
+    Per file di durata estesa (> 35 minuti), applica automaticamente la suddivisione in segmenti
+    da ~30 minuti con PyAV e riallineamento dei timestamp per evitare qualsiasi troncamento
+    o omissione da limite token di output.
     """
     from google import genai
-    from google.genai import types
 
     path = Path(file_path)
     if not path.is_file():
@@ -192,74 +321,74 @@ def transcribe_gemini_audio(
     # Prepara il file e determina il MIME type corretto
     upload_path, mime_type, temp_file_to_clean = prepare_media_for_gemini(str(path), progress_callback)
 
-    uploaded_file = None
     try:
-        if progress_callback:
-            file_mb = Path(upload_path).stat().st_size / (1024 * 1024)
-            progress_callback(0.12, f"Caricamento audio su Google Cloud ({file_mb:.1f} MB, {mime_type})...")
+        dur_sec = get_media_duration(upload_path)
 
-        # Specifichiamo sempre esplicitamente il mime_type in UploadFileConfig
-        upload_config = types.UploadFileConfig(mime_type=mime_type)
-        uploaded_file = client.files.upload(file=upload_path, config=upload_config)
-
-        if progress_callback:
-            progress_callback(0.25, "File caricato! Verifica disponibilità ed elaborazione su Gemini...")
-
-        # Attendi che il file passi allo stato ACTIVE
-        retries = 0
-        max_retries = 90  # fino a 3 minuti per file molto pesanti
-        while uploaded_file.state.name == "PROCESSING" and retries < max_retries:
-            time.sleep(2)
-            uploaded_file = client.files.get(name=uploaded_file.name)
-            retries += 1
-            if progress_callback:
-                progress = min(0.48, 0.25 + (retries / max_retries) * 0.23)
-                progress_callback(progress, f"Elaborazione sul cloud ({retries * 2}s)...")
-
-        if uploaded_file.state.name != "ACTIVE":
-            err_details = getattr(uploaded_file, "error", None)
-            raise RuntimeError(
-                f"Elaborazione del file audio fallita su Gemini (stato: {uploaded_file.state.name}). "
-                f"Dettaglio: {err_details or 'Il file potrebbe essere corrotto o in un formato non supportato.'}"
-            )
-
-        if progress_callback:
-            progress_callback(0.50, f"Generazione trascrizione integrale con {model_name}...")
-
-        context_str = f"Tipologia registrazione: {recording_type}."
-        if extra_context and extra_context.strip():
-            context_str += f" Note di contesto e termini specifici della registrazione: {extra_context.strip()}."
-
-        prompt = (
-            f"Ascolta con la massima attenzione questo file audio in lingua italiana ({context_str}) ed esegui una trascrizione integrale, "
-            "accurata e fedele parola per parola (verbatim).\n"
-            "REGOLE:\n"
-            "1. Riporta ogni frase detta fedelmente, senza riassumere e senza omettere nulla.\n"
-            "2. Includi i timestamp temporali orientativi nel formato [HH:MM:SS] o [MM:SS] ad ogni cambio di battuta o paragrafo.\n"
-            "3. Se ci sono più interlocutori, distingui i turni di parola quando possibile (es. Interlocutore 1, Interlocutore 2)."
+        # Se l'audio supera ~35 minuti (max_chunk_duration_sec + 300s), dividi in segmenti
+        chunks = split_audio_into_chunks(
+            input_path=upload_path,
+            max_chunk_duration_sec=max_chunk_duration_sec,
+            output_format="mp3",
+            sample_rate=44100,
+            bitrate=64000,
+            progress_callback=progress_callback,
         )
 
-        # Tentativo di generazione con retry per gestire eventuali 503 temporanei
-        raw_text = ""
-        for attempt in range(3):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=[uploaded_file, prompt]
-                )
-                raw_text = response.text or ""
-                break
-            except Exception as e:
-                err_s = str(e)
-                if ("503" in err_s or "UNAVAILABLE" in err_s or "429" in err_s) and attempt < 2:
-                    wait_s = (attempt + 1) * 3
-                    if progress_callback:
-                        progress_callback(0.52, f"Server Gemini occupato (503). Nuovo tentativo tra {wait_s}s...")
-                    time.sleep(wait_s)
-                else:
-                    raise e
+        total_chunks = len(chunks)
+        all_chunk_texts = []
 
-        # Genera versione SRT e segmenti
+        if total_chunks > 1:
+            if progress_callback:
+                progress_callback(
+                    0.08,
+                    f"Rilevati {total_chunks} segmenti audio ({format_seconds(dur_sec)} totali). Avvio trascrizione progressiva..."
+                )
+
+            for idx, c in enumerate(chunks, start=1):
+                prog_start = 0.10 + 0.85 * ((idx - 1) / total_chunks)
+                prog_end = 0.10 + 0.85 * (idx / total_chunks)
+
+                c_text = _transcribe_single_gemini_file(
+                    client=client,
+                    upload_path=c["path"],
+                    mime_type="audio/mp3",
+                    model_name=model_name,
+                    recording_type=recording_type,
+                    extra_context=extra_context,
+                    chunk_info=c,
+                    progress_callback=progress_callback,
+                    prog_start=prog_start,
+                    prog_end=prog_end,
+                )
+                if c_text:
+                    all_chunk_texts.append(c_text)
+
+                # Rimuovi file temporaneo del chunk
+                if c.get("is_temp") and Path(c["path"]).exists():
+                    try:
+                        os.remove(c["path"])
+                    except Exception:
+                        pass
+
+            raw_text = "\n\n".join(all_chunk_texts).strip()
+
+        else:
+            # File singolo <= 35 minuti
+            single_chunk = chunks[0] if chunks else None
+            raw_text = _transcribe_single_gemini_file(
+                client=client,
+                upload_path=upload_path,
+                mime_type=mime_type,
+                model_name=model_name,
+                recording_type=recording_type,
+                extra_context=extra_context,
+                chunk_info=single_chunk,
+                progress_callback=progress_callback,
+                prog_start=0.12,
+                prog_end=0.92,
+            )
+
+        # Genera versione SRT e segmenti per l'intero testo unificato
         srt_lines = []
         raw_lines = []
         segments_data = []
@@ -278,24 +407,15 @@ def transcribe_gemini_audio(
             })
 
         if progress_callback:
-            progress_callback(0.95, "Pulizia file remoti...")
+            progress_callback(1.0, f"Trascrizione Gemini completata con successo ({len(lines)} paragrafi)!")
 
         return raw_text, "\n".join(srt_lines), segments_data
 
     finally:
-        # Pulisci sempre il file caricato su Google Cloud per non occupare storage
-        if uploaded_file:
-            try:
-                client.files.delete(name=uploaded_file.name)
-            except Exception:
-                pass
-
-        # Rimuovi eventuale file temporaneo estratto
+        # Rimuovi eventuale traccia audio estratta da video iniziale
         if temp_file_to_clean and os.path.exists(temp_file_to_clean):
             try:
                 os.remove(temp_file_to_clean)
             except Exception:
                 pass
 
-        if progress_callback:
-            progress_callback(1.0, "Trascrizione Gemini completata con successo!")

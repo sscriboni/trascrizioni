@@ -204,3 +204,208 @@ def concatenate_audio_files(
         progress_callback(1.0, f"Concatenazione completata! Durata totale lezione: {total_dur_str}")
 
     return str(out_file), parts_info
+
+
+def split_audio_into_chunks(
+    input_path: str,
+    max_chunk_duration_sec: float = 1800.0,
+    output_format: str = "mp3",
+    sample_rate: int = 44100,
+    bitrate: int = 64000,
+    temp_dir: Optional[str] = None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> List[Dict]:
+    """
+    Divide un file audio o video lungo in segmenti contigui (default ~30 minuti)
+    in un unico passaggio sequenziale (single-pass streaming) con PyAV.
+    
+    Se la durata totale è inferiore o uguale a max_chunk_duration_sec + 300s (es. <= 35 minuti),
+    restituisce direttamente il file originale senza divisione.
+    
+    Ritorna una lista di dizionari con i metadati dei segmenti:
+    [
+        {
+            "chunk_index": 1,
+            "total_chunks": 3,
+            "path": "/percorso/chunk_001.mp3",
+            "start_seconds": 0.0,
+            "end_seconds": 1800.0,
+            "duration_seconds": 1800.0,
+            "start_time_str": "00:00",
+            "end_time_str": "30:00",
+            "is_temp": True
+        },
+        ...
+    ]
+    """
+    in_p = Path(input_path)
+    if not in_p.is_file():
+        raise FileNotFoundError(f"File multimediale non trovato: {input_path}")
+
+    total_duration = get_media_duration(str(in_p))
+
+    # Se rientra nel margine di sicurezza (entro 35 minuti), non suddividere
+    if total_duration <= (max_chunk_duration_sec + 300.0) and total_duration > 0:
+        return [{
+            "chunk_index": 1,
+            "total_chunks": 1,
+            "path": str(in_p),
+            "start_seconds": 0.0,
+            "end_seconds": total_duration,
+            "duration_seconds": total_duration,
+            "start_time_str": format_seconds(0.0),
+            "end_time_str": format_seconds(total_duration),
+            "is_temp": False,
+        }]
+
+    if temp_dir is None:
+        t_dir = Path(tempfile.gettempdir()) / "trascrizioni_audio_chunks"
+    else:
+        t_dir = Path(temp_dir)
+    t_dir.mkdir(parents=True, exist_ok=True)
+
+    target_rate = sample_rate
+    target_layout = "mono"
+    target_format = "fltp"
+    codec_name = "libmp3lame"
+    container_format = "mp3"
+    chunk_samples_target = int(max_chunk_duration_sec * target_rate)
+
+    if progress_callback:
+        progress_callback(0.02, f"Avvio suddivisione audio ({format_seconds(total_duration)}) in segmenti da ~{int(max_chunk_duration_sec // 60)} min...")
+
+    chunks_meta: List[Dict] = []
+
+    with av.open(str(in_p)) as in_container:
+        if not in_container.streams.audio:
+            raise ValueError(f"Nessuna traccia audio rilevata in {in_p.name}")
+        in_stream = in_container.streams.audio[0]
+
+        resampler = av.AudioResampler(
+            format=target_format,
+            layout=target_layout,
+            rate=target_rate,
+        )
+
+        current_chunk_idx = 1
+        samples_in_current_chunk = 0
+        total_samples_processed = 0
+        current_chunk_start_sec = 0.0
+
+        chunk_file_path = str(t_dir / f"{in_p.stem}_chunk_{current_chunk_idx:03d}.{output_format}")
+        out_container = av.open(chunk_file_path, mode="w", format=container_format)
+        out_stream = out_container.add_stream(codec_name, rate=target_rate)
+        out_stream.bit_rate = bitrate
+
+        def close_current_chunk():
+            nonlocal out_container, out_stream, samples_in_current_chunk
+            for packet in out_stream.encode():
+                out_container.mux(packet)
+            out_container.close()
+
+            dur_sec = samples_in_current_chunk / target_rate
+            end_sec = current_chunk_start_sec + dur_sec
+            chunks_meta.append({
+                "chunk_index": current_chunk_idx,
+                "path": chunk_file_path,
+                "start_seconds": current_chunk_start_sec,
+                "end_seconds": end_sec,
+                "duration_seconds": dur_sec,
+                "start_time_str": format_seconds(current_chunk_start_sec),
+                "end_time_str": format_seconds(end_sec),
+                "is_temp": True,
+            })
+
+        for frame in in_container.decode(in_stream):
+            for r_frame in resampler.resample(frame):
+                r_frame.pts = samples_in_current_chunk
+                samples_in_current_chunk += r_frame.samples
+                total_samples_processed += r_frame.samples
+                for packet in out_stream.encode(r_frame):
+                    out_container.mux(packet)
+
+                # Segmento completato: chiudi e apri il successivo
+                if samples_in_current_chunk >= chunk_samples_target:
+                    close_current_chunk()
+
+                    current_chunk_idx += 1
+                    current_chunk_start_sec = total_samples_processed / target_rate
+                    samples_in_current_chunk = 0
+                    chunk_file_path = str(t_dir / f"{in_p.stem}_chunk_{current_chunk_idx:03d}.{output_format}")
+                    out_container = av.open(chunk_file_path, mode="w", format=container_format)
+                    out_stream = out_container.add_stream(codec_name, rate=target_rate)
+                    out_stream.bit_rate = bitrate
+
+                    if progress_callback and total_duration > 0:
+                        prog = min(0.95, (total_samples_processed / target_rate) / total_duration)
+                        progress_callback(prog, f"Creato segmento {current_chunk_idx - 1} ({format_seconds(current_chunk_start_sec)})...")
+
+        # Svuota buffer finale del resampler
+        for r_frame in resampler.resample(None):
+            r_frame.pts = samples_in_current_chunk
+            samples_in_current_chunk += r_frame.samples
+            total_samples_processed += r_frame.samples
+            for packet in out_stream.encode(r_frame):
+                out_container.mux(packet)
+
+        # Salva o chiudi l'ultimo segmento
+        if samples_in_current_chunk > 0:
+            close_current_chunk()
+        else:
+            out_container.close()
+            if Path(chunk_file_path).exists():
+                Path(chunk_file_path).unlink()
+
+    for c in chunks_meta:
+        c["total_chunks"] = len(chunks_meta)
+
+    if progress_callback:
+        progress_callback(1.0, f"Audio suddiviso in {len(chunks_meta)} segmenti pronti per la trascrizione.")
+
+    return chunks_meta
+
+
+def adjust_block_timestamps(text: str, offset_seconds: float) -> str:
+    """
+    Riallinea i timestamp [HH:MM:SS] o [MM:SS] presenti nel testo generato da un modello
+    aggiungendo l'offset temporale della traccia (in secondi).
+    
+    Se i timestamp nel testo sono già allineati all'orario assoluto (es. il primo timestamp è già >= offset),
+    il testo viene restituito inalterato per evitare doppi scostamenti.
+    """
+    if offset_seconds <= 0 or not text:
+        return text
+
+    pattern = re.compile(r'\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]')
+    matches = list(pattern.finditer(text))
+    if not matches:
+        return text
+
+    def parse_match(m) -> float:
+        if m.group(3) is not None:
+            # [HH:MM:SS]
+            h, m_val, s = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            return float(h * 3600 + m_val * 60 + s)
+        else:
+            # [MM:SS]
+            m_val, s = int(m.group(1)), int(m.group(2))
+            return float(m_val * 60 + s)
+
+    first_sec = parse_match(matches[0])
+
+    # Se il primo timestamp è significativamente inferiore all'offset (es. < offset - 60s),
+    # allora i timestamp sono relativi all'inizio del segmento e vanno traslati
+    if first_sec < max(0.0, offset_seconds - 60.0):
+        def repl(m):
+            sec = parse_match(m) + offset_seconds
+            hrs = int(sec // 3600)
+            mins = int((sec % 3600) // 60)
+            secs = int(sec % 60)
+            if hrs > 0:
+                return f"[{hrs:02d}:{mins:02d}:{secs:02d}]"
+            return f"[{mins:02d}:{secs:02d}]"
+
+        return pattern.sub(repl, text)
+
+    return text
+

@@ -1,7 +1,8 @@
 import os
 import time
+import json
 from pathlib import Path
-from typing import Optional, Callable
+from typing import Optional, Callable, Tuple, Dict, Any
 from dotenv import load_dotenv
 
 ENV_PATH = Path(__file__).parent / ".env"
@@ -191,23 +192,34 @@ def build_faithful_correction_instructions(recording_type: str = "Generale", ext
     )
 
 
-def build_fluent_correction_instructions(recording_type: str = "Generale", extra_context: str = "") -> str:
+DEFAULT_FLUENT_RULES = (
+    "1. FLUIDITÀ E SCORREVOLEZZA EDITORIALE: Trasforma lo stile orale in una prosa scritta impeccabile, naturale e piacevole da leggere.\n"
+    "2. RISTRUTTURAZIONE SINTATTICA ED ELIMINAZIONE ANACOLUTI: Correggi le frasi sospese o spezzate, gli anacoluti (cambi di soggetto o accordi scorretti tipici del parlato) e le costruzioni farraginose, ricomponendo periodi armoniosi.\n"
+    "3. RIMOZIONE INTERCALARI E RIDONDANZE: Rimuovi tutti gli intercalari del parlato ('diciamo', 'cioè', 'praticamente', 'insomma', 'ecco', 'in qualche modo') e le ripetizioni pleonastiche dei medesimi concetti a breve distanza.\n"
+    "4. INTEGRITÀ ASSOLUTA DEI CONTENUTI: NON tagliare né riassumere. Tutti gli aneddoti, spiegazioni, passaggi logici, esempi e riferimenti citati nel parlato devono rimanere integralmente presenti nel testo finale.\n"
+    "5. PARAGRAFI BEN STRUTTURATI: Organizza il discorso in paragrafi coerenti, collegati da transizioni naturali.\n"
+    "6. FORMATO OUTPUT: Restituisci unicamente il testo revisionato fluido, senza formule di apertura o commenti a margine."
+)
+
+
+def build_fluent_correction_instructions(
+    recording_type: str = "Generale",
+    extra_context: str = "",
+    custom_rules: Optional[str] = None,
+) -> str:
     """
     Costruisce le istruzioni per la Trascrizione Fluida / Editoriale:
     Rielaborazione stilistica scorrevole, sintassi ripulita, eliminazione di anacoluti e intercalari.
+    Accetta regole di trascrizione personalizzate e memorizzabili.
     """
     context_block = build_context_block(recording_type=recording_type, extra_context=extra_context)
+    rules_text = (custom_rules or "").strip() or DEFAULT_FLUENT_RULES
     return (
         "Sei un editor e revisore editoriale di livello professionale in lingua italiana.\n"
         "Il tuo compito è trasformare la trascrizione in un testo scritto elegante, fluido e piacevole da leggere (Trascrizione Fluida / Editoriale).\n\n"
         f"{context_block}\n"
         "REGOLE RIGIDE E INDEROGABILI (TRASCRIZIONE FLUIDA / EDITORIALE):\n"
-        "1. FLUIDITÀ E SCORREVOLEZZA EDITORIALE: Trasforma lo stile orale in una prosa scritta impeccabile, naturale e piacevole da leggere.\n"
-        "2. RISTRUTTURAZIONE SINTATTICA ED ELIMINAZIONE ANACOLUTI: Correggi le frasi sospese o spezzate, gli anacoluti (cambi di soggetto o accordi scorretti tipici del parlato) e le costruzioni farraginose, ricomponendo periodi armoniosi.\n"
-        "3. RIMOZIONE INTERCALARI E RIDONDANZE: Rimuovi tutti gli intercalari del parlato ('diciamo', 'cioè', 'praticamente', 'insomma', 'ecco', 'in qualche modo') e le ripetizioni pleonastiche dei medesimi concetti a breve distanza.\n"
-        "4. INTEGRITÀ ASSOLUTA DEI CONTENUTI: NON tagliare né riassumere. Tutti gli aneddoti, spiegazioni, passaggi logici, esempi e riferimenti citati nel parlato devono rimanere integralmente presenti nel testo finale.\n"
-        "5. PARAGRAFI BEN STRUTTURATI: Organizza il discorso in paragrafi coerenti, collegati da transizioni naturali.\n"
-        "6. FORMATO OUTPUT: Restituisci unicamente il testo revisionato fluido, senza formule di apertura o commenti a margine."
+        f"{rules_text}"
     )
 
 
@@ -250,10 +262,219 @@ PODCAST_INFORMATICA_RIELABORATO_RULES = (
     "   - Tutti i titoli e sottotitoli (#, ##, ###) devono essere privi di icone grafiche ed emoji, formulati in stile tecnico pulito ed elegante."
 )
 
-RIELABORATO_RULE_PRESETS = {
+FACTORY_RIELABORATO_PRESETS = {
     "🎓 Didattico / Generale (Scuole Superiori)": DEFAULT_RIELABORATO_RULES,
     "🎙️💻 Podcast di Informatica & Tecnologia": PODCAST_INFORMATICA_RIELABORATO_RULES,
 }
+
+# Alias per retrocompatibilità
+RIELABORATO_RULE_PRESETS = FACTORY_RIELABORATO_PRESETS.copy()
+
+# File di persistenza locale per le regole memorizzate
+RULES_CONFIG_FILE = Path(__file__).parent / "rules_presets.json"
+
+
+def get_gcs_config_bucket_name() -> Optional[str]:
+    """Ritorna il nome del bucket Google Cloud Storage per la persistenza se configurato."""
+    return os.getenv("GCS_CONFIG_BUCKET") or os.getenv("RULES_BUCKET_NAME")
+
+
+def _get_gcs_bucket():
+    """Inizializza e restituisce il bucket GCS se configurato nell'ambiente."""
+    bucket_name = get_gcs_config_bucket_name()
+    if not bucket_name:
+        return None
+    try:
+        from google.cloud import storage
+        client = storage.Client()
+        return client.bucket(bucket_name)
+    except Exception as e:
+        print(f"[GCS Config] Impossibile connettersi a GCS ('{bucket_name}'): {e}")
+        return None
+
+
+def load_rules_from_gcs() -> Optional[dict]:
+    """
+    Carica la configurazione rules_presets.json dal bucket Google Cloud Storage.
+    Ritorna il dizionario parsato se presente, altrimenti None.
+    """
+    bucket = _get_gcs_bucket()
+    if not bucket:
+        return None
+    try:
+        blob_name = os.getenv("GCS_RULES_BLOB_NAME", "rules_presets.json")
+        blob = bucket.blob(blob_name)
+        if blob.exists():
+            content = blob.download_as_text(encoding="utf-8")
+            data = json.loads(content)
+            if isinstance(data, dict):
+                print(f"[GCS Config] Configurazione caricata con successo da gs://{bucket.name}/{blob_name}")
+                return data
+    except Exception as e:
+        print(f"[GCS Config] Avviso durante lettura da gs://{getattr(bucket, 'name', '')}: {e}")
+    return None
+
+
+def save_rules_to_gcs(data: dict) -> bool:
+    """
+    Salva la configurazione rules_presets.json sul bucket Google Cloud Storage.
+    Ritorna True se il salvataggio è andato a buon fine, altrimenti False.
+    """
+    bucket = _get_gcs_bucket()
+    if not bucket:
+        return False
+    try:
+        blob_name = os.getenv("GCS_RULES_BLOB_NAME", "rules_presets.json")
+        blob = bucket.blob(blob_name)
+        content = json.dumps(data, ensure_ascii=False, indent=2)
+        blob.upload_from_string(content, content_type="application/json")
+        print(f"[GCS Config] Configurazione sincronizzata con successo su gs://{bucket.name}/{blob_name}")
+        return True
+    except Exception as e:
+        print(f"[GCS Config] Avviso durante salvataggio su gs://{getattr(bucket, 'name', '')}: {e}")
+        return False
+
+
+def load_all_rules_config(force_local: bool = False) -> dict:
+    """
+    Carica la configurazione persistente delle regole.
+    Se configurato su Google Cloud Run (tramite GCS_CONFIG_BUCKET), tenta prima
+    di caricare la configurazione dal bucket Google Cloud Storage per mantenere la persistenza
+    tra riavvii e nuovi deploy. Altrimenti carica da rules_presets.json locale.
+    """
+    defaults = {
+        "active_rielaborato_preset": "🎓 Didattico / Generale (Scuole Superiori)",
+        "rielaborato_presets": FACTORY_RIELABORATO_PRESETS.copy(),
+        "fluent_rules": DEFAULT_FLUENT_RULES,
+    }
+
+    data = None
+    if not force_local:
+        data = load_rules_from_gcs()
+
+    if data is None:
+        if not RULES_CONFIG_FILE.exists():
+            save_all_rules_config(defaults)
+            return defaults
+        try:
+            with open(RULES_CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = defaults
+
+    if not isinstance(data, dict):
+        data = defaults
+    else:
+        if "rielaborato_presets" not in data or not isinstance(data["rielaborato_presets"], dict) or not data["rielaborato_presets"]:
+            data["rielaborato_presets"] = FACTORY_RIELABORATO_PRESETS.copy()
+        for k, v in FACTORY_RIELABORATO_PRESETS.items():
+            if k not in data["rielaborato_presets"]:
+                data["rielaborato_presets"][k] = v
+
+        if "active_rielaborato_preset" not in data or data["active_rielaborato_preset"] not in data["rielaborato_presets"]:
+            data["active_rielaborato_preset"] = list(data["rielaborato_presets"].keys())[0]
+
+        if "fluent_rules" not in data or not str(data["fluent_rules"]).strip():
+            data["fluent_rules"] = DEFAULT_FLUENT_RULES
+
+    # Aggiorna anche la cache locale su disco
+    try:
+        with open(RULES_CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+    return data
+
+
+def save_all_rules_config(data: dict, sync_gcs: bool = True) -> None:
+    """Salva su disco locale e, se configurato, sincronizza su Google Cloud Storage."""
+    try:
+        with open(RULES_CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Errore nel salvataggio di {RULES_CONFIG_FILE}: {e}")
+
+    if sync_gcs:
+        save_rules_to_gcs(data)
+
+
+def export_rules_config_json() -> str:
+    """Restituisce l'intera configurazione come stringa JSON formattata per il backup o download."""
+    cfg = load_all_rules_config()
+    return json.dumps(cfg, ensure_ascii=False, indent=2)
+
+
+def import_rules_config_json(json_content: str) -> Tuple[bool, str, dict]:
+    """
+    Importa una configurazione completa da una stringa JSON, la valida e la salva.
+    Ritorna: (successo, messaggio, dizionario_config)
+    """
+    try:
+        data = json.loads(json_content)
+        if not isinstance(data, dict):
+            return False, "Il file JSON non contiene un dizionario valido.", {}
+
+        if "rielaborato_presets" not in data or not isinstance(data["rielaborato_presets"], dict):
+            return False, "Il file non contiene la sezione obbligatoria 'rielaborato_presets'.", {}
+
+        # Assicura la presenza dei preset base di fabbrica
+        for k, v in FACTORY_RIELABORATO_PRESETS.items():
+            if k not in data["rielaborato_presets"]:
+                data["rielaborato_presets"][k] = v
+
+        if "active_rielaborato_preset" not in data or data["active_rielaborato_preset"] not in data["rielaborato_presets"]:
+            data["active_rielaborato_preset"] = list(data["rielaborato_presets"].keys())[0]
+
+        if "fluent_rules" not in data or not str(data["fluent_rules"]).strip():
+            data["fluent_rules"] = DEFAULT_FLUENT_RULES
+
+        save_all_rules_config(data, sync_gcs=True)
+        return True, "Configurazione ripristinata e sincronizzata con successo!", data
+    except Exception as e:
+        return False, f"Errore durante l'elaborazione del file JSON: {e}", {}
+
+
+def save_rielaborato_preset(preset_name: str, rules_text: str, set_as_active: bool = True) -> dict:
+    """Salva o aggiorna un profilo di regole per il Rielaborato e aggiorna il file JSON/GCS."""
+    cfg = load_all_rules_config()
+    cfg["rielaborato_presets"][preset_name] = rules_text.strip()
+    if set_as_active:
+        cfg["active_rielaborato_preset"] = preset_name
+    save_all_rules_config(cfg)
+    return cfg
+
+
+def delete_rielaborato_preset(preset_name: str) -> dict:
+    """Elimina un profilo utente. Se era attivo, reimposta il primo profilo disponibile."""
+    cfg = load_all_rules_config()
+    if preset_name in cfg["rielaborato_presets"]:
+        del cfg["rielaborato_presets"][preset_name]
+        if not cfg["rielaborato_presets"]:
+            cfg["rielaborato_presets"] = FACTORY_RIELABORATO_PRESETS.copy()
+        if cfg.get("active_rielaborato_preset") == preset_name or cfg.get("active_rielaborato_preset") not in cfg["rielaborato_presets"]:
+            cfg["active_rielaborato_preset"] = list(cfg["rielaborato_presets"].keys())[0]
+        save_all_rules_config(cfg)
+    return cfg
+
+
+def reset_rules_to_factory() -> dict:
+    """Ripristina la configurazione predefinita di fabbrica su disco e su Cloud Storage."""
+    defaults = {
+        "active_rielaborato_preset": "🎓 Didattico / Generale (Scuole Superiori)",
+        "rielaborato_presets": FACTORY_RIELABORATO_PRESETS.copy(),
+        "fluent_rules": DEFAULT_FLUENT_RULES,
+    }
+    save_all_rules_config(defaults)
+    return defaults
+
+
+def save_fluent_rules(rules_text: str) -> dict:
+    """Salva le regole personalizzate per la trascrizione fluida su disco e su Cloud Storage."""
+    cfg = load_all_rules_config()
+    cfg["fluent_rules"] = rules_text.strip()
+    save_all_rules_config(cfg)
+    return cfg
 
 
 def build_rielaborato_instructions(
@@ -496,6 +717,7 @@ def correct_transcription_fluent(
     model_name: str = "gemini-flash-lite-latest",
     recording_type: str = "Generale",
     extra_context: str = "",
+    custom_rules: Optional[str] = None,
     status_callback: Optional[Callable[[str], None]] = None,
 ) -> str:
     """
@@ -512,7 +734,11 @@ def correct_transcription_fluent(
         raise ValueError("Chiave API di Gemini non configurata. Inseriscila nella barra laterale o nel file .env.")
 
     client = genai.Client(api_key=resolved_key)
-    system_instruction = build_fluent_correction_instructions(recording_type=recording_type, extra_context=extra_context)
+    system_instruction = build_fluent_correction_instructions(
+        recording_type=recording_type,
+        extra_context=extra_context,
+        custom_rules=custom_rules,
+    )
 
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
@@ -753,6 +979,12 @@ def generate_rielaborato(
         "## 2. Elaborazione Discorsiva e Approfondita dei Contenuti\n\n"
         f"{joined_parts}\n\n"
         f"{clean_notes}"
+    )
+
+    from export_utils import append_metrics_if_missing
+    full_document = append_metrics_if_missing(
+        rielaborato_text=full_document,
+        source_text=text,
     )
 
     return full_document.strip()

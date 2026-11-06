@@ -10,6 +10,8 @@ env/
 venv/
 .venv/
 output/
+audio/
+audio elaborati/
 testo.txt
 *.bat
 *.sh

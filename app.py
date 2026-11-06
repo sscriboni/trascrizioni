@@ -16,14 +16,34 @@ from gemini_service import (
     generate_topic_breakdown,
     DEFAULT_RIELABORATO_RULES,
     PODCAST_INFORMATICA_RIELABORATO_RULES,
+    FACTORY_RIELABORATO_PRESETS,
     RIELABORATO_RULE_PRESETS,
+    DEFAULT_FLUENT_RULES,
+    load_all_rules_config,
+    save_all_rules_config,
+    save_rielaborato_preset,
+    delete_rielaborato_preset,
+    reset_rules_to_factory,
+    save_fluent_rules,
+    export_rules_config_json,
+    import_rules_config_json,
+    get_gcs_config_bucket_name,
 )
 from export_utils import (
     save_transcription_session,
     generate_base_prefix,
     generate_zip_name,
     create_zip_archive_bytes,
+    create_batch_zip_archive_bytes,
+    create_rielaborato_pdf_bytes,
+    move_to_processed_audio,
+    AUDIO_INPUT_DIR,
+    AUDIO_PROCESSED_DIR,
     OUTPUT_DIR,
+    RIELABORATI_DIR,
+    TRASCRIZIONI_DIR,
+    ZIP_DIR,
+    LOGS_DIR,
 )
 from drive_service import (
     download_file_from_google_drive,
@@ -41,7 +61,43 @@ st.set_page_config(
     page_title="Studio Trascrizioni & Analisi Gemini",
     page_icon="🎙️",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
+)
+
+# Stile CSS per rendere i controlli di collasso/espansione della barra laterale ben evidenti
+st.markdown(
+    """
+    <style>
+    /* Pulsante di espansione barra laterale (quando collassata) */
+    [data-testid="stSidebarCollapsedControl"] {
+        display: flex !important;
+        visibility: visible !important;
+        background-color: #f1f5f9;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        padding: 4px 8px;
+        margin: 6px;
+        box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+        transition: all 0.2s ease-in-out;
+    }
+    [data-testid="stSidebarCollapsedControl"]:hover {
+        background-color: #e2e8f0;
+        border-color: #2563eb;
+        box-shadow: 0 2px 6px rgba(37,99,235,0.2);
+    }
+    /* Pulsante di chiusura sidebar (quando aperta) */
+    [data-testid="stSidebarCollapseButton"] button {
+        background-color: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 6px;
+    }
+    [data-testid="stSidebarCollapseButton"] button:hover {
+        background-color: #e2e8f0;
+        border-color: #2563eb;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 # Inizializzazione Session State
@@ -53,8 +109,21 @@ if "fluent_text" not in st.session_state:
     st.session_state.fluent_text = ""
 if "rielaborato_text" not in st.session_state:
     st.session_state.rielaborato_text = ""
+
+# Inizializzazione Regole Memorizzate da File (rules_presets.json)
+saved_rules_config = load_all_rules_config()
+if "rielaborato_presets" not in st.session_state:
+    st.session_state.rielaborato_presets = saved_rules_config.get("rielaborato_presets", FACTORY_RIELABORATO_PRESETS.copy())
+if "active_rielaborato_preset" not in st.session_state:
+    st.session_state.active_rielaborato_preset = saved_rules_config.get(
+        "active_rielaborato_preset", list(st.session_state.rielaborato_presets.keys())[0]
+    )
 if "rielaborato_rules" not in st.session_state:
-    st.session_state.rielaborato_rules = DEFAULT_RIELABORATO_RULES
+    st.session_state.rielaborato_rules = st.session_state.rielaborato_presets.get(
+        st.session_state.active_rielaborato_preset, DEFAULT_RIELABORATO_RULES
+    )
+if "fluent_rules" not in st.session_state:
+    st.session_state.fluent_rules = saved_rules_config.get("fluent_rules", DEFAULT_FLUENT_RULES)
 # Alias retrocompatibilità
 if "breakdown_text" not in st.session_state:
     st.session_state.breakdown_text = ""
@@ -80,69 +149,89 @@ if "concat_cache_key" not in st.session_state:
     st.session_state.concat_cache_key = ""
 if "concatenated_audio_path" not in st.session_state:
     st.session_state.concatenated_audio_path = None
+if "source_files_to_move" not in st.session_state:
+    st.session_state.source_files_to_move = []
+if "lesson_groups" not in st.session_state:
+    st.session_state.lesson_groups = [
+        {
+            "id": 1,
+            "files": [],
+            "topic": "",
+            "specify_dt": True,
+            "date": datetime.date.today(),
+            "time": datetime.time(9, 0),
+        }
+    ]
+if "next_lesson_id" not in st.session_state:
+    st.session_state.next_lesson_id = 2
+if "batch_results" not in st.session_state:
+    st.session_state.batch_results = []
 
-# --- SIDEBAR: Configurazione ---
+# --- SIDEBAR: Configurazione (Collassabile) ---
 with st.sidebar:
     st.title("⚙️ Impostazioni")
+    st.caption("💡 Fai clic sulla freccia in alto a sinistra (**◀**) per chiudere questa colonna e avere tutto lo schermo a disposizione.")
 
-    st.subheader("🔑 Google Gemini API")
-    stored_key = get_stored_api_key() or ""
-    api_key_input = st.text_input(
-        "Chiave API:",
-        value=stored_key,
-        type="password",
-        help="Inserisci la tua chiave API di Google AI Studio (Gemini). Verrà utilizzata per l'analisi e la correzione.",
-    )
-
-    col_key_save, col_key_status = st.columns([1, 1])
-    with col_key_save:
-        if st.button("💾 Salva in .env"):
-            if api_key_input.strip():
-                save_api_key(api_key_input)
-                st.success("Chiave salvata!")
-            else:
-                st.warning("Inserisci una chiave valida.")
-
-    with col_key_status:
-        if api_key_input.strip():
-            st.caption("🟢 Chiave presente")
-        else:
-            st.caption("🔴 Chiave mancante")
-
-    st.divider()
-
-    st.subheader("🎙️ Motore di Trascrizione")
-    engine_choice = st.radio(
-        "Modalità ASR:",
-        options=["Cloud: Gemini Audio (Rapido ⚡)", "Locale: faster-whisper (Offline 🔒)"],
-        index=0,
-        help="Gemini Audio carica il file su File API e trascrive 1 ora di audio in circa 1-2 minuti. Whisper elabora in locale su CPU senza usare internet.",
-    )
-
-    whisper_model = "small"
-    if "faster-whisper" in engine_choice:
-        whisper_model = st.selectbox(
-            "Modello Whisper:",
-            options=["tiny", "base", "small", "medium", "large-v3"],
-            index=2,
-            help="'small' offre il miglior compromesso tra velocità e accuratezza su CPU. 'medium' è più preciso ma più lento per file da 1 ora.",
+    with st.expander("🔑 Google Gemini API", expanded=True):
+        stored_key = get_stored_api_key() or ""
+        api_key_input = st.text_input(
+            "Chiave API:",
+            value=stored_key,
+            type="password",
+            help="Inserisci la tua chiave API di Google AI Studio (Gemini). Verrà utilizzata per l'analisi e la correzione.",
         )
 
-    st.subheader("🧠 Modello Gemini")
-    gemini_model = st.selectbox(
-        "Modello Gemini:",
-        options=[
-            "gemini-flash-lite-latest",
-            "gemini-3.5-flash-lite",
-            "gemini-flash-latest",
-            "gemini-pro-latest",
-        ],
-        index=0,
-        help="gemini-flash-lite-latest è ultra-veloce e ha altissima disponibilità per evitare l'errore di sovraccarico temporaneo (503).",
-    )
+        col_key_save, col_key_status = st.columns([1, 1])
+        with col_key_save:
+            if st.button("💾 Salva in .env"):
+                if api_key_input.strip():
+                    save_api_key(api_key_input)
+                    st.success("Chiave salvata!")
+                else:
+                    st.warning("Inserisci una chiave valida.")
 
-    st.divider()
-    st.caption(f"📁 **Archivio locale:** `{OUTPUT_DIR.resolve()}`")
+        with col_key_status:
+            if api_key_input.strip():
+                st.caption("🟢 Chiave presente")
+            else:
+                st.caption("🔴 Chiave mancante")
+
+    with st.expander("🎙️ Modelli & Motore Trascrizione", expanded=True):
+        engine_choice = st.radio(
+            "Modalità ASR:",
+            options=["Cloud: Gemini Audio (Rapido ⚡)", "Locale: faster-whisper (Offline 🔒)"],
+            index=0,
+            help="Gemini Audio carica il file su File API e trascrive 1 ora di audio in circa 1-2 minuti. Whisper elabora in locale su CPU senza usare internet.",
+        )
+
+        whisper_model = "small"
+        if "faster-whisper" in engine_choice:
+            whisper_model = st.selectbox(
+                "Modello Whisper:",
+                options=["tiny", "base", "small", "medium", "large-v3"],
+                index=2,
+                help="'small' offre il miglior compromesso tra velocità e accuratezza su CPU. 'medium' è più preciso ma più lento per file da 1 ora.",
+            )
+
+        gemini_model = st.selectbox(
+            "Modello Gemini:",
+            options=[
+                "gemini-flash-lite-latest",
+                "gemini-3.5-flash-lite",
+                "gemini-flash-latest",
+                "gemini-pro-latest",
+            ],
+            index=0,
+            help="gemini-flash-lite-latest è ultra-veloce e ha altissima disponibilità per evitare l'errore di sovraccarico temporaneo (503).",
+        )
+
+    with st.expander("📂 Cartelle di Lavoro", expanded=False):
+        st.caption(f"📥 **Input audio:** `{AUDIO_INPUT_DIR.resolve()}`")
+        st.caption(f"📦 **Audio elaborati:** `{AUDIO_PROCESSED_DIR.resolve()}`")
+        st.caption(f"📑 **Rielaborati (.md):** `{RIELABORATI_DIR.resolve()}`")
+        st.caption(f"✍️ **Trascrizioni (.txt):** `{TRASCRIZIONI_DIR.resolve()}`")
+        st.caption(f"🗜️ **Archivi (.zip):** `{ZIP_DIR.resolve()}`")
+        st.caption(f"📋 **Log:** `{LOGS_DIR.resolve()}`")
 
 # --- AREA PRINCIPALE ---
 st.title("🎙️ Studio Trascrizioni & Analisi Gemini")
@@ -155,79 +244,190 @@ st.markdown(
 audio_source_type = st.radio(
     "Seleziona origine audio:",
     options=[
+        "Cartella locale 'audio' 📂",
         "Carica file (Drag & Drop)",
         "Link Google Drive ☁️",
-        "Seleziona da file già presenti nella cartella di progetto",
     ],
     horizontal=True,
 )
 
-audio_file_path = None
-audio_file_name = None
-
 workspace_dir = Path(__file__).parent
 media_extensions = {".mp3", ".mp4", ".wav", ".m4a", ".ogg", ".aac", ".wma", ".flac", ".webm", ".mkv"}
 
-# 1. ORIGINE: CARICA FILE (DRAG & DROP)
-if audio_source_type == "Carica file (Drag & Drop)":
+# Lista delle lezioni configurate pronte per l'elaborazione del lotto
+configured_lessons = []
+
+# 1. ORIGINE: CARTELLA LOCALE 'audio' (MULTI-LEZIONE IN BATCH)
+if audio_source_type == "Cartella locale 'audio' 📂":
+    all_available_files = [
+        f.name for f in sorted(AUDIO_INPUT_DIR.iterdir())
+        if f.is_file() and f.suffix.lower() in media_extensions
+    ]
+    if not all_available_files:
+        st.info(
+            f"📂 Nessun file multimediale rilevato nella cartella `audio/` (`{AUDIO_INPUT_DIR.resolve()}`).\n\n"
+            "Copia qui i file audio o video da elaborare per comporre le lezioni."
+        )
+    else:
+        st.markdown("#### 📚 Composizione Lezioni del Lotto")
+        st.caption(
+            "Crea una o più lezioni selezionando i rispettivi file audio e assegnando titolo e data/ora. "
+            "I file assegnati a una lezione vengono automaticamente esclusi dalle altre per evitare duplicazioni."
+        )
+
+        groups_to_render = st.session_state.lesson_groups
+        total_groups = len(groups_to_render)
+
+        for g_idx, grp in enumerate(groups_to_render, start=1):
+            with st.container(border=True):
+                col_c1, col_c2 = st.columns([4, 1])
+                with col_c1:
+                    topic_label = grp.get("topic") or (grp["files"][0] if grp.get("files") else f"Lezione {g_idx}")
+                    st.markdown(f"##### 📖 Lezione {g_idx}: *{topic_label}*")
+                with col_c2:
+                    if total_groups > 1:
+                        if st.button("🗑️ Rimuovi", key=f"btn_del_grp_{grp['id']}", use_container_width=True):
+                            st.session_state.lesson_groups = [g for g in groups_to_render if g["id"] != grp["id"]]
+                            st.rerun()
+
+                # Esclusione automatica dei file già assegnati alle altre lezioni
+                assigned_elsewhere = set()
+                for other_g in groups_to_render:
+                    if other_g["id"] != grp["id"]:
+                        assigned_elsewhere.update(other_g.get("files", []))
+
+                available_for_grp = [fn for fn in all_available_files if fn not in assigned_elsewhere]
+                current_selected = [fn for fn in grp.get("files", []) if fn in available_for_grp]
+
+                selected_files = st.multiselect(
+                    f"File audio/video per la Lezione {g_idx} (in ordine di ascolto):",
+                    options=available_for_grp,
+                    default=current_selected,
+                    key=f"ms_grp_{grp['id']}",
+                    help="Seleziona uno o più file per questa specifica lezione. Se selezioni più file, verranno uniti in sequenza automatica."
+                )
+                grp["files"] = selected_files
+
+                col_t, col_dt_chk, col_dt, col_tm = st.columns([2.5, 1.1, 1.2, 1.2])
+                with col_t:
+                    t_val = st.text_input(
+                        "Nome / Argomento lezione:",
+                        value=grp.get("topic", ""),
+                        key=f"top_{grp['id']}",
+                        placeholder="es. DirittoPrivato_Lezione1",
+                        help="Un vocabolo o titolo (senza spazi) usato nei nomi dei file generati."
+                    )
+                    clean_t = re.sub(r'[^a-zA-Z0-9_\-]', '', t_val.strip())
+                    grp["topic"] = clean_t
+                with col_dt_chk:
+                    st.write("")
+                    st.write("")
+                    use_dt = st.checkbox("Data/Ora", value=grp.get("specify_dt", True), key=f"chk_dt_{grp['id']}")
+                    grp["specify_dt"] = use_dt
+                with col_dt:
+                    if use_dt:
+                        d_val = st.date_input("Data:", value=grp.get("date") or datetime.date.today(), key=f"date_{grp['id']}")
+                        grp["date"] = d_val
+                    else:
+                        grp["date"] = None
+                with col_tm:
+                    if use_dt:
+                        tm_val = st.time_input("Ora:", value=grp.get("time") or datetime.datetime.now().time().replace(second=0, microsecond=0), key=f"time_{grp['id']}")
+                        grp["time"] = tm_val
+                    else:
+                        grp["time"] = None
+
+                if selected_files:
+                    first_file = selected_files[0]
+                    prev_zip = generate_zip_name(
+                        original_filename=first_file,
+                        topic=grp.get("topic"),
+                        audio_date=grp.get("date"),
+                        audio_time=grp.get("time"),
+                    )
+                    multi_note = f" (🔗 {len(selected_files)} parti da unificare)" if len(selected_files) > 1 else ""
+                    st.caption(f"📦 Archivio ZIP previsto: **`{prev_zip}`**{multi_note}")
+
+        # Pulsanti gestione lotto
+        col_add_btn, col_rst_btn, col_stats = st.columns([1.5, 1.5, 2.0])
+        with col_add_btn:
+            if st.button("➕ Aggiungi un'altra Lezione", use_container_width=True):
+                st.session_state.lesson_groups.append({
+                    "id": st.session_state.next_lesson_id,
+                    "files": [],
+                    "topic": "",
+                    "specify_dt": True,
+                    "date": datetime.date.today(),
+                    "time": datetime.datetime.now().time().replace(second=0, microsecond=0),
+                })
+                st.session_state.next_lesson_id += 1
+                st.rerun()
+        with col_rst_btn:
+            if st.button("🔄 Resetta composizione", use_container_width=True):
+                st.session_state.lesson_groups = [{
+                    "id": 1,
+                    "files": [],
+                    "topic": "",
+                    "specify_dt": True,
+                    "date": datetime.date.today(),
+                    "time": datetime.datetime.now().time().replace(second=0, microsecond=0),
+                }]
+                st.session_state.next_lesson_id = 2
+                st.rerun()
+        with col_stats:
+            valid_grps = [g for g in st.session_state.lesson_groups if g.get("files")]
+            tot_audios = sum(len(g.get("files", [])) for g in valid_grps)
+            st.info(f"📋 **Lotto configurato:** {len(valid_grps)} lezioni ({tot_audios} file audio)")
+
+        for g in st.session_state.lesson_groups:
+            if g.get("files"):
+                configured_lessons.append({
+                    "source_type": "local",
+                    "files": g["files"],
+                    "topic": g.get("topic") or re.sub(r'[^a-zA-Z0-9_\-]', '', Path(g["files"][0]).stem),
+                    "date": g.get("date"),
+                    "time": g.get("time"),
+                })
+
+# 2. ORIGINE: CARICA FILE (DRAG & DROP)
+elif audio_source_type == "Carica file (Drag & Drop)":
     uploaded_files = st.file_uploader(
         "Trascina qui uno o più file audio o video della lezione:",
         type=["mp3", "mp4", "wav", "m4a", "ogg", "aac", "webm", "flac"],
         accept_multiple_files=True,
-        help="Puoi caricare un singolo file audio oppure selezionare più parti (es. parte 1, parte 2): verranno concatenate automaticamente in un'unica lezione.",
+        help="Puoi caricare un singolo file audio oppure selezionare più parti: verranno concatenate automaticamente.",
     )
+    col_t_drop, col_dt_drop = st.columns([1.5, 1.5])
+    with col_t_drop:
+        dd_topic_raw = st.text_input("Nome / Argomento della lezione:", value=st.session_state.get("audio_topic", ""), placeholder="es. DirittoPrivato_Lezione1")
+        dd_topic = re.sub(r'[^a-zA-Z0-9_\-]', '', dd_topic_raw.strip())
+    with col_dt_drop:
+        col_d1, col_d2 = st.columns([1, 1])
+        with col_d1:
+            dd_date = st.date_input("Data audio:", value=datetime.date.today(), key="dd_date")
+        with col_d2:
+            dd_time = st.time_input("Ora audio:", value=datetime.datetime.now().time().replace(second=0, microsecond=0), key="dd_time")
+
     if uploaded_files:
         temp_dir = Path(tempfile.gettempdir()) / "trascrizioni_upload"
         temp_dir.mkdir(parents=True, exist_ok=True)
+        saved_paths = []
+        for f in uploaded_files:
+            p = temp_dir / f.name
+            p.write_bytes(f.getbuffer())
+            saved_paths.append(str(p))
 
-        if len(uploaded_files) == 1:
-            uf = uploaded_files[0]
-            audio_file_name = uf.name
-            temp_path = temp_dir / uf.name
-            temp_path.write_bytes(uf.getbuffer())
-            audio_file_path = str(temp_path)
-            st.session_state.audio_parts = []
-        else:
-            st.info(f"📚 **Rilevati {len(uploaded_files)} file audio per questa lezione.** Verranno uniti in sequenza.")
+        configured_lessons.append({
+            "source_type": "upload",
+            "files": saved_paths,
+            "topic": dd_topic or Path(saved_paths[0]).stem,
+            "date": dd_date,
+            "time": dd_time,
+        })
+        st.info(f"📁 {len(uploaded_files)} file caricati pronti all'elaborazione.")
 
-            # Ordina o lascia l'ordine di selezione
-            col_sort, _ = st.columns([1.5, 2.5])
-            with col_sort:
-                sort_alpha = st.checkbox("Ordina file alfabeticamente per nome (es. Parte1, Parte2)", value=True)
-
-            files_to_process = list(uploaded_files)
-            if sort_alpha:
-                files_to_process = sorted(files_to_process, key=lambda f: f.name)
-
-            saved_paths = []
-            for f in files_to_process:
-                p = temp_dir / f.name
-                p.write_bytes(f.getbuffer())
-                saved_paths.append(str(p))
-
-            cache_key = "upload_" + "_".join([Path(p).name for p in saved_paths])
-
-            if (st.session_state.concat_cache_key != cache_key or
-                not st.session_state.concatenated_audio_path or
-                not Path(st.session_state.concatenated_audio_path).is_file()):
-                with st.spinner(f"🔗 Concatenazione di {len(saved_paths)} parti audio in un'unica lezione in corso..."):
-                    first_stem = Path(saved_paths[0]).stem
-                    out_target = str(temp_dir / f"{first_stem}_lezione_completa.mp3")
-                    concat_path, parts = concatenate_audio_files(
-                        saved_paths,
-                        output_path=out_target,
-                        output_format="mp3"
-                    )
-                    st.session_state.concat_cache_key = cache_key
-                    st.session_state.concatenated_audio_path = concat_path
-                    st.session_state.audio_parts = parts
-
-            audio_file_path = st.session_state.concatenated_audio_path
-            first_stem = Path(saved_paths[0]).stem
-            audio_file_name = f"{first_stem}_lezione_unificata.mp3"
-
-# 2. ORIGINE: GOOGLE DRIVE
-elif audio_source_type == "Link Google Drive ☁️":
+# 3. ORIGINE: GOOGLE DRIVE
+else:
     st.info(
         "💡 **Come usare Google Drive:** Incolla uno o più link di condivisione di Google Drive (uno per riga se la lezione è suddivisa in più file audio). "
         "Assicurati che su Drive i file siano impostati con **'Chiunque abbia il link può visualizzare'**."
@@ -236,14 +436,24 @@ elif audio_source_type == "Link Google Drive ☁️":
     with col_gdrive_url:
         gdrive_url_input = st.text_area(
             "Link Google Drive (inserisci uno o più link, uno per riga):",
-            placeholder="es. https://drive.google.com/file/d/1A2B3C.../view?usp=sharing\nes. https://drive.google.com/file/d/4D5E6F.../view?usp=sharing",
-            help="Incolla uno o più link di condivisione di file audio o video da Google Drive.",
+            placeholder="es. https://drive.google.com/file/d/1A2B3C.../view?usp=sharing",
             height=90,
         )
     with col_gdrive_act:
         st.write("")
         st.write("")
         download_gdrive_btn = st.button("📥 Importa da Drive", use_container_width=True)
+
+    col_t_gd, col_dt_gd = st.columns([1.5, 1.5])
+    with col_t_gd:
+        gd_topic_raw = st.text_input("Nome / Argomento della lezione:", value=st.session_state.get("audio_topic", ""), placeholder="es. DirittoPrivato_Lezione1", key="gd_topic")
+        gd_topic = re.sub(r'[^a-zA-Z0-9_\-]', '', gd_topic_raw.strip())
+    with col_dt_gd:
+        col_gd_d, col_gd_t = st.columns([1, 1])
+        with col_gd_d:
+            gd_date = st.date_input("Data audio:", value=datetime.date.today(), key="gd_date")
+        with col_gd_t:
+            gd_time = st.time_input("Ora audio:", value=datetime.datetime.now().time().replace(second=0, microsecond=0), key="gd_time")
 
     if download_gdrive_btn and gdrive_url_input.strip():
         raw_lines = [l.strip() for l in gdrive_url_input.strip().splitlines() if l.strip()]
@@ -264,154 +474,16 @@ elif audio_source_type == "Link Google Drive ☁️":
                 st.error(f"❌ {e}")
 
     if st.session_state.gdrive_downloaded_items:
-        valid_items = [(p, n) for p, n in st.session_state.gdrive_downloaded_items if Path(p).is_file()]
-        if len(valid_items) == 1:
-            audio_file_path = valid_items[0][0]
-            audio_file_name = valid_items[0][1]
-            st.session_state.audio_parts = []
-            st.caption(f"📁 File attivo da Google Drive: **{audio_file_name}**")
-        elif len(valid_items) > 1:
-            st.info(f"📚 **Rilevati {len(valid_items)} file scaricati da Google Drive per questa lezione.**")
-            paths_to_concat = [p for p, _ in valid_items]
-            cache_key = "gdrive_" + "_".join([Path(p).name for p in paths_to_concat])
-
-            if (st.session_state.concat_cache_key != cache_key or
-                not st.session_state.concatenated_audio_path or
-                not Path(st.session_state.concatenated_audio_path).is_file()):
-                with st.spinner(f"🔗 Concatenazione di {len(paths_to_concat)} file audio da Google Drive in corso..."):
-                    first_stem = Path(paths_to_concat[0]).stem
-                    temp_dir = Path(tempfile.gettempdir()) / "trascrizioni_gdrive"
-                    out_target = str(temp_dir / f"{first_stem}_lezione_completa.mp3")
-                    concat_path, parts = concatenate_audio_files(
-                        paths_to_concat,
-                        output_path=out_target,
-                        output_format="mp3"
-                    )
-                    st.session_state.concat_cache_key = cache_key
-                    st.session_state.concatenated_audio_path = concat_path
-                    st.session_state.audio_parts = parts
-
-            audio_file_path = st.session_state.concatenated_audio_path
-            first_stem = Path(valid_items[0][1]).stem
-            audio_file_name = f"{first_stem}_lezione_unificata.mp3"
-
-# 3. ORIGINE: FILE LOCALI NELLA CARTELLA DI PROGETTO
-else:
-    available_files = [f.name for f in workspace_dir.iterdir() if f.suffix.lower() in media_extensions]
-    if available_files:
-        selected_files = st.multiselect(
-            "Seleziona uno o più file audio per la lezione (in ordine di ascolto):",
-            options=available_files,
-            help="Seleziona un singolo file o più parti audio nell'ordine corretto per concatenarli in un'unica lezione."
-        )
-        if len(selected_files) == 1:
-            audio_file_name = selected_files[0]
-            audio_file_path = str(workspace_dir / selected_files[0])
-            st.session_state.audio_parts = []
-        elif len(selected_files) > 1:
-            st.info(f"📚 **Selezionati {len(selected_files)} file dalla cartella per questa lezione.**")
-            paths_to_concat = [str(workspace_dir / fn) for fn in selected_files]
-            cache_key = "local_" + "_".join(selected_files)
-
-            if (st.session_state.concat_cache_key != cache_key or
-                not st.session_state.concatenated_audio_path or
-                not Path(st.session_state.concatenated_audio_path).is_file()):
-                with st.spinner(f"🔗 Concatenazione di {len(selected_files)} file audio in corso..."):
-                    first_stem = Path(selected_files[0]).stem
-                    temp_dir = Path(tempfile.gettempdir()) / "trascrizioni_local_concat"
-                    temp_dir.mkdir(parents=True, exist_ok=True)
-                    out_target = str(temp_dir / f"{first_stem}_lezione_completa.mp3")
-                    concat_path, parts = concatenate_audio_files(
-                        paths_to_concat,
-                        output_path=out_target,
-                        output_format="mp3"
-                    )
-                    st.session_state.concat_cache_key = cache_key
-                    st.session_state.concatenated_audio_path = concat_path
-                    st.session_state.audio_parts = parts
-
-            audio_file_path = st.session_state.concatenated_audio_path
-            first_stem = Path(selected_files[0]).stem
-            audio_file_name = f"{first_stem}_lezione_unificata.mp3"
-    else:
-        st.info("Nessun file audio/video rilevato nella cartella del progetto.")
-
-# Box Dettaglio Parti Concatenate (se multi-audio)
-if st.session_state.audio_parts and len(st.session_state.audio_parts) > 1:
-    with st.expander(f"🧩 **Composizione della Lezione ({len(st.session_state.audio_parts)} parti unificate)**", expanded=True):
-        st.markdown(
-            "| Parte | File Sorgente | Inizio | Fine | Durata |\n"
-            "| :---: | :--- | :---: | :---: | :---: |\n" +
-            "\n".join([f"| **{p['part']}** | `{p['name']}` | {p['start_time_str']} | {p['end_time_str']} | {p['duration_str']} |" for p in st.session_state.audio_parts])
-        )
-        total_sec = st.session_state.audio_parts[-1]["end_seconds"]
-        st.caption(f"⏱️ **Durata complessiva della lezione unificata:** `{format_seconds(total_sec)}`")
-
-# Player Audio & Download Audio Unificato
-if audio_file_path and Path(audio_file_path).is_file():
-    st.audio(audio_file_path)
-    file_size_mb = Path(audio_file_path).stat().st_size / (1024 * 1024)
-
-    col_play_info, col_play_dl = st.columns([2.5, 1.5])
-    with col_play_info:
-        if st.session_state.audio_parts and len(st.session_state.audio_parts) > 1:
-            st.caption(f"🎧 **Audio Unificato della Lezione:** `{audio_file_name}` | Dimensione: **{file_size_mb:.1f} MB** ({len(st.session_state.audio_parts)} parti)")
-        else:
-            st.caption(f"📄 File: **{audio_file_name}** | Dimensione: **{file_size_mb:.1f} MB**")
-
-    with col_play_dl:
-        if st.session_state.audio_parts and len(st.session_state.audio_parts) > 1:
-            with open(audio_file_path, "rb") as f_aud:
-                st.download_button(
-                    "⬇️ Scarica Audio Completo (.mp3)",
-                    data=f_aud.read(),
-                    file_name=audio_file_name,
-                    mime="audio/mp3",
-                    use_container_width=True,
-                    help="Scarica il file audio unificato contenente tutte le parti concatenate della lezione."
-                )
-
-# Informazioni Audio per Nomenclatura e Archivio ZIP
-st.subheader("🏷️ Informazioni Audio & Archivio (.ZIP)")
-col_arg_input, col_dt_pick = st.columns([1.4, 1.6])
-
-with col_arg_input:
-    audio_topic_raw = st.text_input(
-        "Argomento dell'audio (un vocabolo senza spazi):",
-        value=st.session_state.get("audio_topic", ""),
-        placeholder="es. Fisica, Riunione, Bilancio, Lezione5...",
-        help="Tipicamente un solo vocabolo senza spazi. Se specificato insieme a data e ora, il file ZIP scaricabile si chiamerà <argomento>_<yyyymmdd>_<ora>.zip",
-    )
-    audio_topic_clean = re.sub(r'[^a-zA-Z0-9_\-]', '', audio_topic_raw.strip())
-    if audio_topic_raw.strip() and audio_topic_clean != audio_topic_raw.strip():
-        st.caption(f"ℹ️ Argomento formattato senza spazi: **`{audio_topic_clean}`**")
-
-with col_dt_pick:
-    specify_dt = st.checkbox(
-        "📅 Specifica Data e Ora dell'audio",
-        value=bool(st.session_state.get("audio_date")),
-        help="Se selezionato, la data (nel formato yyyymmdd) e l'ora verranno concatenate all'argomento nel nome del file .zip",
-    )
-    if specify_dt:
-        col_d, col_t = st.columns([1, 1])
-        with col_d:
-            audio_date_val = st.date_input("Data audio:", value=st.session_state.get("audio_date") or datetime.date.today())
-        with col_t:
-            audio_time_val = st.time_input("Ora audio:", value=st.session_state.get("audio_time") or datetime.datetime.now().time().replace(microsecond=0))
-    else:
-        audio_date_val = None
-        audio_time_val = None
-
-preview_zip = generate_zip_name(
-    original_filename=audio_file_name or "audio",
-    topic=audio_topic_clean,
-    audio_date=audio_date_val,
-    audio_time=audio_time_val,
-)
-if audio_topic_clean and audio_date_val:
-    st.caption(f"📦 Nome file ZIP generato: **`{preview_zip}`** *(Argomento + Data yyyymmdd + Ora)*")
-else:
-    st.caption(f"📦 Nome file ZIP generato: **`{preview_zip}`** *(Nome predefinito da file audio)*")
+        valid_items = [p for p, _ in st.session_state.gdrive_downloaded_items if Path(p).is_file()]
+        if valid_items:
+            configured_lessons.append({
+                "source_type": "gdrive",
+                "files": valid_items,
+                "topic": gd_topic or Path(valid_items[0]).stem,
+                "date": gd_date,
+                "time": gd_time,
+            })
+            st.info(f"☁️ {len(valid_items)} file scaricati da Drive pronti all'elaborazione.")
 
 # Configurazione Contesto Registrazione
 st.subheader("🎯 Tipologia & Contesto della Registrazione")
@@ -450,339 +522,573 @@ extra_context_notes = st.text_input(
     help="Inserisci parole chiave insolite, nomi propri, acronimi o l'argomento: Gemini li userà come riferimento per azzerare gli errori di trascrizione."
 )
 
-with st.expander("📝 Regole di creazione del Rielaborato (parametro personalizzabile)", expanded=False):
-    st.caption("Personalizza le direttive che Gemini applicherà per redigere il documento **Rielaborato** (stile, estensione, linguaggio, formattazione):")
-    
-    col_preset, col_apply = st.columns([3, 1.5])
-    with col_preset:
-        preset_choice = st.selectbox(
-            "Carica un profilo di regole preconfigurato:",
-            options=list(RIELABORATO_RULE_PRESETS.keys()),
-            index=1 if "Informatica" in rec_type_choice else 0,
-            key="preset_rules_selector"
+with st.expander("⚙️ Regole di Trascrizione & Rielaborato (personalizzabili e memorizzabili)", expanded=False):
+    tab_rules_rielab, tab_rules_fluent, tab_rules_backup = st.tabs([
+        "📑 Regole Rielaborato (Profili & Personalizzazione)",
+        "✍️ Regole Trascrizione Fluida",
+        "💾 Backup & Persistenza Cloud",
+    ])
+
+    with tab_rules_rielab:
+        st.caption(
+            "Personalizza le direttive che Gemini applica per redigere il documento **Rielaborato** "
+            "(stile, volume ~80%, registro, formattazione concetti chiave). Tutte le modifiche possono essere memorizzate su disco."
         )
-    with col_apply:
-        st.write("")
-        st.write("")
-        if st.button("📥 Carica Profilo", use_container_width=True):
-            st.session_state.rielaborato_rules = RIELABORATO_RULE_PRESETS[preset_choice]
+
+        presets_dict = st.session_state.get("rielaborato_presets", FACTORY_RIELABORATO_PRESETS)
+        preset_names = list(presets_dict.keys())
+
+        # Se l'utente seleziona il tipo audio Podcast Informatica, seleziona automaticamente il profilo dedicato
+        if "Informatica" in rec_type_choice and "🎙️💻 Podcast di Informatica & Tecnologia" in preset_names:
+            if st.session_state.get("_prev_rec_type") != rec_type_choice:
+                st.session_state.active_rielaborato_preset = "🎙️💻 Podcast di Informatica & Tecnologia"
+                st.session_state.rielaborato_rules = presets_dict["🎙️💻 Podcast di Informatica & Tecnologia"]
+                st.session_state._prev_rec_type = rec_type_choice
+        else:
+            st.session_state._prev_rec_type = rec_type_choice
+
+        current_active = st.session_state.get("active_rielaborato_preset", preset_names[0])
+        if current_active not in preset_names:
+            current_active = preset_names[0]
+            st.session_state.active_rielaborato_preset = current_active
+        active_idx = preset_names.index(current_active)
+
+        col_p1, col_p2 = st.columns([3.2, 1.3])
+        with col_p1:
+            selected_preset_name = st.selectbox(
+                "Profilo attivo di regole:",
+                options=preset_names,
+                index=active_idx,
+                key="sb_active_rielab_preset",
+                help="Seleziona il profilo di regole da applicare o modificare."
+            )
+        with col_p2:
+            st.write("")
+            st.write("")
+            if st.button("📥 Ricarica Profilo", key="btn_load_active_preset", use_container_width=True):
+                st.session_state.active_rielaborato_preset = selected_preset_name
+                st.session_state.rielaborato_rules = presets_dict[selected_preset_name]
+                st.rerun()
+
+        if selected_preset_name != st.session_state.active_rielaborato_preset:
+            st.session_state.active_rielaborato_preset = selected_preset_name
+            st.session_state.rielaborato_rules = presets_dict[selected_preset_name]
             st.rerun()
 
-    rules_input_val = st.text_area(
-        "Regole di creazione applicate:",
-        value=st.session_state.get("rielaborato_rules", DEFAULT_RIELABORATO_RULES),
-        height=220,
-        help="Modifica queste regole per personalizzare lo stile di scrittura, l'estensione percentuale, il registro linguistico o i vincoli di formattazione."
-    )
-    col_reset_r, _ = st.columns([2.2, 2.8])
-    with col_reset_r:
-        if st.button("🔄 Ripristina profilo Didattico predefinito"):
-            st.session_state.rielaborato_rules = DEFAULT_RIELABORATO_RULES
-            st.rerun()
-    st.session_state.rielaborato_rules = rules_input_val
+        area_key = f"area_rules_{st.session_state.active_rielaborato_preset}"
+        rules_input_val = st.text_area(
+            f"Regole applicate al profilo '{st.session_state.active_rielaborato_preset}':",
+            value=st.session_state.get("rielaborato_rules", presets_dict.get(st.session_state.active_rielaborato_preset, DEFAULT_RIELABORATO_RULES)),
+            height=220,
+            key=area_key,
+            help="Modifica queste direttive per personalizzare la generazione del saggio/rielaborato."
+        )
+        st.session_state.rielaborato_rules = rules_input_val
+
+        col_save, col_new, col_del = st.columns([1.7, 1.9, 1.4])
+        with col_save:
+            if st.button("💾 Memorizza Modifiche", use_container_width=True, help="Salva le modifiche apportate a questo profilo su disco"):
+                cfg = save_rielaborato_preset(st.session_state.active_rielaborato_preset, rules_input_val, set_as_active=True)
+                st.session_state.rielaborato_presets = cfg["rielaborato_presets"]
+                st.toast(f"✅ Regole memorizzate su disco per '{st.session_state.active_rielaborato_preset}'!")
+                st.rerun()
+
+        with col_new:
+            with st.popover("➕ Salva come nuovo profilo...", use_container_width=True):
+                new_preset_name = st.text_input("Nome nuovo profilo:", placeholder="es. 🎧 Tech Podcast Personale")
+                if st.button("Salva e Memorizza", key="btn_save_new_preset", use_container_width=True):
+                    clean_name = new_preset_name.strip()
+                    if clean_name:
+                        cfg = save_rielaborato_preset(clean_name, rules_input_val, set_as_active=True)
+                        st.session_state.rielaborato_presets = cfg["rielaborato_presets"]
+                        st.session_state.active_rielaborato_preset = clean_name
+                        st.session_state.rielaborato_rules = rules_input_val
+                        st.toast(f"✅ Profilo '{clean_name}' creato e memorizzato su disco!")
+                        st.rerun()
+                    else:
+                        st.warning("Specifica un nome per il profilo.")
+
+        with col_del:
+            is_base = st.session_state.active_rielaborato_preset in FACTORY_RIELABORATO_PRESETS
+            if st.button("🗑️ Elimina Profilo", disabled=is_base, use_container_width=True, help="I profili base di fabbrica non possono essere eliminati"):
+                cfg = delete_rielaborato_preset(st.session_state.active_rielaborato_preset)
+                st.session_state.rielaborato_presets = cfg["rielaborato_presets"]
+                st.session_state.active_rielaborato_preset = cfg["active_rielaborato_preset"]
+                st.session_state.rielaborato_rules = st.session_state.rielaborato_presets[st.session_state.active_rielaborato_preset]
+                st.toast("🗑️ Profilo eliminato.")
+                st.rerun()
+
+        st.write("")
+        col_rst, _ = st.columns([2.5, 2.5])
+        with col_rst:
+            if st.button("🔄 Ripristina profili predefiniti di fabbrica", key="btn_reset_all_rules"):
+                cfg = reset_rules_to_factory()
+                st.session_state.rielaborato_presets = cfg["rielaborato_presets"]
+                st.session_state.active_rielaborato_preset = cfg["active_rielaborato_preset"]
+                st.session_state.rielaborato_rules = st.session_state.rielaborato_presets[st.session_state.active_rielaborato_preset]
+                st.session_state.fluent_rules = cfg["fluent_rules"]
+                st.toast("🔄 Profili ripristinati alle impostazioni di fabbrica.")
+                st.rerun()
+
+    with tab_rules_fluent:
+        st.caption(
+            "Personalizza le direttive che Gemini applica per la redazione della **Trascrizione Fluida** "
+            "(rimozione intercalari, riorganizzazione sintattica, scorrevolezza editoriale). Le modifiche possono essere memorizzate su disco."
+        )
+        fluent_rules_val = st.text_area(
+            "Regole applicate alla Trascrizione Fluida:",
+            value=st.session_state.get("fluent_rules", DEFAULT_FLUENT_RULES),
+            height=200,
+            key="area_fluent_rules",
+            help="Modifica queste regole per personalizzare la trascrizione fluida ed editoriale."
+        )
+        st.session_state.fluent_rules = fluent_rules_val
+
+        col_sf, col_rf = st.columns([2, 3])
+        with col_sf:
+            if st.button("💾 Memorizza Regole Trascrizione", key="btn_save_fluent_rules", use_container_width=True):
+                save_fluent_rules(fluent_rules_val)
+                st.toast("✅ Regole di trascrizione fluida memorizzate con successo su disco!")
+                st.rerun()
+        with col_rf:
+            if st.button("🔄 Ripristina regole di trascrizione predefinite", key="btn_reset_fluent_rules"):
+                save_fluent_rules(DEFAULT_FLUENT_RULES)
+                st.session_state.fluent_rules = DEFAULT_FLUENT_RULES
+                st.toast("🔄 Regole di trascrizione fluida ripristinate ai valori predefiniti.")
+                st.rerun()
+
+    with tab_rules_backup:
+        st.caption(
+            "Gestisci il salvataggio permanente delle regole e dei parametri di rielaborazione. "
+            "Su Google Cloud Run, i parametri vengono sincronizzati automaticamente su Google Cloud Storage per non perdersi ad ogni aggiornamento o riavvio."
+        )
+
+        # Stato della persistenza Cloud Storage
+        gcs_bucket = get_gcs_config_bucket_name()
+        if gcs_bucket:
+            st.success(f"🟢 **Persistenza Cloud attiva**: i parametri sono sincronizzati automaticamente con il bucket `gs://{gcs_bucket}/rules_presets.json`.")
+        else:
+            st.info("⚪ **Persistenza Locale**: i parametri sono salvati nel file `rules_presets.json` locale. Su Google Cloud Run puoi impostare la variabile d'ambiente `GCS_CONFIG_BUCKET` per abilitare la persistenza automatica sul cloud.")
+
+        col_bk1, col_bk2 = st.columns([1, 1], gap="medium")
+
+        with col_bk1:
+            st.markdown("##### 📥 Esporta Configurazione")
+            st.write("Scarica tutti i profili e le regole personalizzate come file JSON sul tuo computer.")
+            current_config_json = export_rules_config_json()
+            st.download_button(
+                label="📥 Scarica rules_presets.json",
+                data=current_config_json,
+                file_name="rules_presets.json",
+                mime="application/json",
+                use_container_width=True,
+                help="Scarica il file di configurazione con tutti i profili e le regole correnti."
+            )
+
+        with col_bk2:
+            st.markdown("##### 📤 Importa Configurazione")
+            st.write("Carica un file `rules_presets.json` per ripristinare i profili di regole salvati.")
+            uploaded_json_file = st.file_uploader(
+                "Seleziona file JSON:",
+                type=["json"],
+                key="uploader_rules_presets_json",
+                help="Carica un file JSON contenente i profili di regole."
+            )
+            if uploaded_json_file is not None:
+                if st.button("🚀 Applica e Memorizza Configurazione", use_container_width=True, type="primary"):
+                    try:
+                        content_str = uploaded_json_file.getvalue().decode("utf-8")
+                        success, msg, new_cfg = import_rules_config_json(content_str)
+                        if success:
+                            st.session_state.rielaborato_presets = new_cfg["rielaborato_presets"]
+                            st.session_state.active_rielaborato_preset = new_cfg["active_rielaborato_preset"]
+                            st.session_state.rielaborato_rules = new_cfg["rielaborato_presets"].get(
+                                new_cfg["active_rielaborato_preset"], DEFAULT_RIELABORATO_RULES
+                            )
+                            st.session_state.fluent_rules = new_cfg.get("fluent_rules", DEFAULT_FLUENT_RULES)
+                            st.success(msg)
+                            st.rerun()
+                        else:
+                            st.error(msg)
+                    except Exception as ex:
+                        st.error(f"Errore nella lettura del file: {ex}")
 
 st.divider()
 
 # Controlli di esecuzione
 col_btn, col_chk1, col_chk2 = st.columns([1.8, 1.4, 1.4])
 
+n_ready = len(configured_lessons)
+btn_label = f"🚀 Avvia Elaborazione del Lotto ({n_ready} lezioni)" if n_ready > 1 else ("🚀 Avvia Elaborazione (1 lezione)" if n_ready == 1 else "🚀 Avvia Elaborazione")
+
 with col_btn:
-    start_btn = st.button("🚀 Avvia Elaborazione", type="primary", use_container_width=True)
+    start_btn = st.button(btn_label, type="primary", use_container_width=True, disabled=(n_ready == 0))
 
 with col_chk1:
     do_fluent = st.checkbox(
         "1. Trascrizione Fluida",
         value=True,
-        help="Trascrive l'audio ed elabora direttamente la trascrizione fluida ed editoriale (senza passaggi intermedi non necessari)."
+        help="Trascrive l'audio ed elabora la trascrizione fluida ed editoriale (senza intercalari)."
     )
 with col_chk2:
     do_rielaborato = st.checkbox(
         "2. Rielaborato",
         value=True,
-        help="Genera l'elaborazione discorsiva e approfondita in prosa fluida mantenendo circa l'80% del volume originale per studenti delle superiori (senza elenchi puntati a catena, senza prima persona, senza oralità, con concetti chiave in grassetto)."
+        help="Genera il saggio critico organico e approfondito in prosa fluida (~80% del volume) per studenti."
     )
 
-# ESECUZIONE DELLA PIPELINE
+# ESECUZIONE DELLA PIPELINE MULTI-LEZIONE IN BATCH
 if start_btn:
-    if not audio_file_path:
-        st.error("Seleziona o carica un file audio prima di avviare il processo.")
+    if not configured_lessons:
+        st.error("Seleziona almeno un file audio per almeno una lezione prima di avviare il processo.")
     else:
         active_key = api_key_input.strip()
         needs_gemini = ("Gemini Audio" in engine_choice and do_fluent) or do_fluent or do_rielaborato
         if needs_gemini and not active_key:
             st.error("È richiesta la Chiave API di Gemini per completare i passaggi selezionati. Inseriscila nella barra laterale.")
         else:
-            st.session_state.current_audio_name = audio_file_name
-            st.session_state.audio_topic = audio_topic_clean
-            st.session_state.audio_date = audio_date_val
-            st.session_state.audio_time = audio_time_val
+            total_lessons = len(configured_lessons)
+            batch_results = []
 
-            # Costruisci contesto integrato se la lezione è composta da più parti
-            effective_extra_context = extra_context_notes.strip() if extra_context_notes else ""
-            if st.session_state.audio_parts and len(st.session_state.audio_parts) > 1:
-                parts_desc = "Struttura delle parti concatenate di questa lezione: " + ", ".join([
-                    f"Parte {p['part']} ('{p['name']}', da {p['start_time_str']} a {p['end_time_str']})"
-                    for p in st.session_state.audio_parts
-                ])
-                effective_extra_context = f"{effective_extra_context} | {parts_desc}" if effective_extra_context else parts_desc
+            prog_master = st.progress(0.0)
+            status_master = st.empty()
 
-            status_container = st.status("Elaborazione in corso...", expanded=True)
-            prog_bar = st.progress(0.0)
+            for idx, lesson in enumerate(configured_lessons, start=1):
+                lesson_topic = lesson.get("topic") or f"Lezione_{idx}"
+                lesson_files = lesson.get("files", [])
+                lesson_date = lesson.get("date")
+                lesson_time = lesson.get("time")
+                source_type = lesson.get("source_type", "local")
 
-            try:
-                # 1. TRASCRIZIONE AUDIO & GENERAZIONE TRASCRIZIONE FLUIDA
-                if do_fluent:
-                    status_container.update(label=f"Fase 1/2: Trascrizione audio ({effective_rec_type})...", state="running")
+                status_master.markdown(f"### ⏳ Elaborazione Lezione {idx}/{total_lessons}: **{lesson_topic}**")
 
-                    def on_progress(p: float, msg: str):
-                        prog_bar.progress(p * 0.4)
-                        status_container.write(f"🎙️ {msg}")
+                with st.status(f"Lezione {idx}/{total_lessons}: {lesson_topic} ({len(lesson_files)} file)", expanded=True) as status_box:
+                    lesson_ops_log = []
+                    try:
+                        lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Avvio elaborazione lezione: '{lesson_topic}' ({len(lesson_files)} file)")
+                        # 1. Preparazione file (singolo o concatenazione)
+                        if source_type == "local":
+                            source_paths = [str(AUDIO_INPUT_DIR / fn) for fn in lesson_files]
+                        else:
+                            source_paths = [str(fn) for fn in lesson_files]
 
-                    if "Gemini Audio" in engine_choice:
-                        raw_txt, srt_txt, _ = transcribe_gemini_audio(
-                            file_path=audio_file_path,
-                            api_key=active_key,
-                            model_name=gemini_model,
+                        if len(source_paths) == 1:
+                            cur_audio_path = source_paths[0]
+                            cur_audio_name = Path(cur_audio_path).name
+                            cur_parts = []
+                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] File audio singolo rilevato: '{cur_audio_name}'")
+                        else:
+                            status_box.write(f"🔗 Concatenazione di {len(source_paths)} parti audio...")
+                            first_stem = Path(source_paths[0]).stem
+                            temp_concat_dir = Path(tempfile.gettempdir()) / "trascrizioni_batch_concat"
+                            temp_concat_dir.mkdir(parents=True, exist_ok=True)
+                            out_concat = str(temp_concat_dir / f"{first_stem}_unificata_{idx}.mp3")
+                            cur_audio_path, cur_parts = concatenate_audio_files(
+                                source_paths,
+                                output_path=out_concat,
+                                output_format="mp3"
+                            )
+                            cur_audio_name = f"{first_stem}_lezione_unificata.mp3"
+                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Concatenazione PyAV completata: {len(cur_parts)} parti unificate -> '{cur_audio_name}'")
+
+                        # Contesto extra arricchito con dettagli parti
+                        lesson_extra_context = extra_context_notes.strip() if extra_context_notes else ""
+                        if cur_parts and len(cur_parts) > 1:
+                            parts_desc = "Struttura delle parti concatenate di questa lezione: " + ", ".join([
+                                f"Parte {p['part']} ('{p['name']}', da {p['start_time_str']} a {p['end_time_str']})"
+                                for p in cur_parts
+                            ])
+                            lesson_extra_context = f"{lesson_extra_context} | {parts_desc}" if lesson_extra_context else parts_desc
+
+                        cur_raw = ""
+                        cur_srt = ""
+                        cur_fluent = ""
+                        cur_rielab = ""
+
+                        # 2. Trascrizione Audio
+                        if do_fluent:
+                            status_box.write(f"🎙️ Trascrizione audio con {engine_choice}...")
+                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Avvio trascrizione con {engine_choice}...")
+                            if "Gemini Audio" in engine_choice:
+                                cur_raw, cur_srt, _ = transcribe_gemini_audio(
+                                    file_path=cur_audio_path,
+                                    api_key=active_key,
+                                    model_name=gemini_model,
+                                    recording_type=effective_rec_type,
+                                    extra_context=lesson_extra_context,
+                                    progress_callback=lambda prog, msg: status_box.write(f"🎙️ {msg}"),
+                                )
+                            else:
+                                cur_raw, cur_srt, _ = transcribe_whisper(
+                                    file_path=cur_audio_path,
+                                    model_size=whisper_model,
+                                    progress_callback=lambda prog, msg: status_box.write(f"🎙️ {msg}"),
+                                )
+                            raw_w_count = len(cur_raw.split()) if cur_raw else 0
+                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Trascrizione audio completata ({raw_w_count} parole grezze)")
+
+                            status_box.write(f"✍️ Elaborazione Trascrizione Fluida con {gemini_model}...")
+                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Avvio revisione fluida ed editoriale con {gemini_model}...")
+                            cur_fluent = correct_transcription_fluent(
+                                text=cur_raw,
+                                api_key=active_key,
+                                model_name=gemini_model,
+                                recording_type=effective_rec_type,
+                                extra_context=lesson_extra_context,
+                                custom_rules=st.session_state.get("fluent_rules", DEFAULT_FLUENT_RULES),
+                                status_callback=lambda msg: status_box.write(msg),
+                            )
+                            fl_w_count = len(cur_fluent.split()) if cur_fluent else 0
+                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Trascrizione fluida completata ({fl_w_count} parole)")
+
+                        # 3. Generazione del Rielaborato
+                        if do_rielaborato:
+                            source_for_rielab = cur_fluent or cur_raw
+                            if source_for_rielab:
+                                status_box.write(f"📑 Redazione Rielaborato (saggio critico organico) con {gemini_model}...")
+                                active_preset_label = st.session_state.get("active_rielaborato_preset", "Default")
+                                lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Avvio redazione Rielaborato con {gemini_model} (preset: '{active_preset_label}')...")
+                                cur_rielab = generate_rielaborato(
+                                    text=source_for_rielab,
+                                    api_key=active_key,
+                                    model_name=gemini_model,
+                                    recording_type=effective_rec_type,
+                                    extra_context=lesson_extra_context,
+                                    creation_rules=st.session_state.get("rielaborato_rules", DEFAULT_RIELABORATO_RULES),
+                                    status_callback=lambda msg: status_box.write(msg),
+                                )
+                                rielab_w_count = len(cur_rielab.split()) if cur_rielab else 0
+                                lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Rielaborato didattico completato ({rielab_w_count} parole)")
+
+                        # 4. Salvataggio sessione su disco in output/
+                        lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Salvataggio sessione in rielaborati, trascrizioni e archivio ZIP con PDF...")
+                        saved = save_transcription_session(
+                            original_filename=cur_audio_name,
+                            raw_text=cur_raw,
+                            srt_text=cur_srt,
+                            fluent_text=cur_fluent,
+                            rielaborato_text=cur_rielab,
                             recording_type=effective_rec_type,
-                            extra_context=effective_extra_context,
-                            progress_callback=on_progress,
-                        )
-                    else:
-                        raw_txt, srt_txt, _ = transcribe_whisper(
-                            file_path=audio_file_path,
-                            model_size=whisper_model,
-                            progress_callback=on_progress,
+                            topic=lesson_topic,
+                            audio_date=lesson_date,
+                            audio_time=lesson_time,
+                            audio_parts=cur_parts,
+                            creation_rules=st.session_state.get("rielaborato_rules"),
+                            operations_log=lesson_ops_log,
                         )
 
-                    st.session_state.raw_text = raw_txt
-                    st.session_state.srt_text = srt_txt
-                    prog_bar.progress(0.40)
-                    status_container.write("✅ Trascrizione audio acquisita!")
+                        # 5. Spostamento file elaborati nella cartella 'audio elaborati'
+                        moved = move_to_processed_audio(source_paths)
+                        if moved:
+                            status_box.write(f"📦 Archiviati {len(moved)} file in `{AUDIO_PROCESSED_DIR.name}`.")
+                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Archiviati {len(moved)} file sorgente in '{AUDIO_PROCESSED_DIR.name}'")
 
-                    # Rielaborazione stilistica fluida diretta
-                    status_container.update(label=f"Fase 1/2: Elaborazione Trascrizione Fluida ed Editoriale...", state="running")
-                    status_container.write(f"📖 Rielaborazione stilistica scorrevole senza intercalari né anacoluti con {gemini_model}...")
-
-                    fluent = correct_transcription_fluent(
-                        text=raw_txt,
-                        api_key=active_key,
-                        model_name=gemini_model,
-                        recording_type=effective_rec_type,
-                        extra_context=effective_extra_context,
-                        status_callback=lambda msg: status_container.write(msg),
-                    )
-                    st.session_state.fluent_text = fluent
-                    prog_bar.progress(0.65)
-                    status_container.write("✅ Trascrizione fluida completata con successo!")
-
-                # 2. GENERAZIONE DEL RIELABORATO
-                if do_rielaborato:
-                    source_for_rielab = st.session_state.fluent_text or st.session_state.raw_text
-                    if source_for_rielab:
-                        status_container.update(label=f"Fase 2/2: Generazione del Rielaborato ({effective_rec_type})...", state="running")
-                        status_container.write(f"📑 Redazione saggio critico organico e scomposizione concettuale per studenti con {gemini_model}...")
-                        prog_bar.progress(0.75)
-
-                        rielab_res = generate_rielaborato(
-                            text=source_for_rielab,
-                            api_key=active_key,
-                            model_name=gemini_model,
-                            recording_type=effective_rec_type,
-                            extra_context=effective_extra_context,
-                            creation_rules=st.session_state.get("rielaborato_rules", DEFAULT_RIELABORATO_RULES),
-                            status_callback=lambda msg: status_container.write(msg),
+                        prefix = generate_base_prefix(
+                            original_filename=cur_audio_name,
+                            topic=lesson_topic,
+                            audio_date=lesson_date,
+                            audio_time=lesson_time,
                         )
-                        st.session_state.rielaborato_text = rielab_res
-                        st.session_state.breakdown_text = rielab_res
-                        prog_bar.progress(0.95)
-                        status_container.write("✅ Rielaborato generato con successo!")
 
-                # Salvataggio sessione su disco
-                saved = save_transcription_session(
-                    original_filename=audio_file_name,
-                    raw_text=st.session_state.raw_text,
-                    srt_text=st.session_state.srt_text,
-                    fluent_text=st.session_state.fluent_text,
-                    rielaborato_text=st.session_state.get("rielaborato_text") or st.session_state.get("breakdown_text"),
-                    recording_type=effective_rec_type,
-                    topic=audio_topic_clean,
-                    audio_date=audio_date_val,
-                    audio_time=audio_time_val,
-                    audio_parts=st.session_state.audio_parts,
-                    creation_rules=st.session_state.get("rielaborato_rules"),
-                )
-                st.session_state.saved_paths = {k: str(v) for k, v in saved.items()}
+                        batch_results.append({
+                            "success": True,
+                            "topic": lesson_topic,
+                            "date": lesson_date,
+                            "time": lesson_time,
+                            "prefix": prefix,
+                            "files": lesson_files,
+                            "audio_path": cur_audio_path,
+                            "audio_name": cur_audio_name,
+                            "audio_parts": cur_parts,
+                            "fluent_text": cur_fluent,
+                            "rielaborato_text": cur_rielab,
+                            "raw_text": cur_raw,
+                            "saved_paths": {k: str(v) for k, v in saved.items()},
+                        })
+                        status_box.update(label=f"✅ Lezione {idx}/{total_lessons} ({lesson_topic}) completata con successo!", state="complete")
 
-                prog_bar.progress(1.0)
-                status_container.update(label="🎉 Elaborazione completata e file salvati in archivio!", state="complete")
+                    except Exception as e:
+                        status_box.update(label=f"❌ Errore nella Lezione {idx}/{total_lessons} ({lesson_topic}): {str(e)}", state="error")
+                        status_box.exception(e)
+                        batch_results.append({
+                            "success": False,
+                            "topic": lesson_topic,
+                            "date": lesson_date,
+                            "time": lesson_time,
+                            "files": lesson_files,
+                            "error": str(e),
+                        })
+                        # I file NON vengono spostati se c'è stato un errore!
 
-            except Exception as e:
-                status_container.update(label=f"❌ Errore durante l'elaborazione: {str(e)}", state="error")
-                st.exception(e)
+                prog_master.progress(idx / total_lessons)
 
-# --- VISUALIZZAZIONE RISULTATI ---
-if st.session_state.fluent_text or st.session_state.get("rielaborato_text") or st.session_state.get("breakdown_text"):
+            st.session_state.batch_results = batch_results
+            succ_count = sum(1 for r in batch_results if r.get("success"))
+            status_master.markdown(f"### 🎉 Lotto terminato: **{succ_count} su {total_lessons}** lezioni elaborate con successo!")
+
+            # Aggiorna lo stato globale con l'ultima lezione per retrocompatibilità
+            if succ_count > 0:
+                last_succ = [r for r in batch_results if r.get("success")][-1]
+                st.session_state.fluent_text = last_succ.get("fluent_text", "")
+                st.session_state.rielaborato_text = last_succ.get("rielaborato_text", "")
+                st.session_state.breakdown_text = last_succ.get("rielaborato_text", "")
+                st.session_state.raw_text = last_succ.get("raw_text", "")
+                st.session_state.current_audio_name = last_succ.get("audio_name", "")
+                st.session_state.audio_topic = last_succ.get("topic", "")
+                st.session_state.audio_date = last_succ.get("date")
+                st.session_state.audio_time = last_succ.get("time")
+                st.session_state.saved_paths = last_succ.get("saved_paths", {})
+                st.session_state.audio_parts = last_succ.get("audio_parts", [])
+
+            # Reset schede lezioni per rimuovere i file appena elaborati
+            if audio_source_type == "Cartella locale 'audio' 📂":
+                st.session_state.lesson_groups = [{
+                    "id": 1,
+                    "files": [],
+                    "topic": "",
+                    "specify_dt": True,
+                    "date": datetime.date.today(),
+                    "time": datetime.datetime.now().time().replace(second=0, microsecond=0),
+                }]
+                st.session_state.next_lesson_id = 2
+
+
+# --- VISUALIZZAZIONE DEI RISULTATI (SINGOLI & CUMULATIVI) ---
+if st.session_state.get("batch_results"):
     st.divider()
+    all_res = st.session_state.batch_results
+    successful_res = [r for r in all_res if r.get("success")]
+    failed_res = [r for r in all_res if not r.get("success")]
 
-    # Prefisso base comune per ZIP e singoli file
-    current_prefix = generate_base_prefix(
-        original_filename=st.session_state.current_audio_name or "audio",
-        topic=st.session_state.get("audio_topic"),
-        audio_date=st.session_state.get("audio_date"),
-        audio_time=st.session_state.get("audio_time"),
-    )
-    current_zip_name = f"{current_prefix}.zip"
+    st.subheader("🎉 Risultati Elaborazione Lotto")
 
-    # Box di Download Archivio Completo .ZIP
-    if st.session_state.saved_paths:
-        paths_dict = {k: Path(v) for k, v in st.session_state.saved_paths.items()}
-        zip_bytes = create_zip_archive_bytes(paths_dict)
-
-        st.subheader("📦 Download Risultati Completi (.ZIP)")
-        col_zip_btn, col_zip_info = st.columns([1.8, 2.2])
-        with col_zip_btn:
+    col_m1, col_m2, col_m3 = st.columns([1.2, 1.2, 2.5])
+    with col_m1:
+        st.metric("✅ Lezioni Riuscite", len(successful_res))
+    with col_m2:
+        st.metric("❌ Errori", len(failed_res))
+    with col_m3:
+        if successful_res:
+            batch_zip_bytes = create_batch_zip_archive_bytes(successful_res)
+            batch_zip_filename = f"lotto_lezioni_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
             st.download_button(
-                label="⬇️ Scarica Archivio Completo (.ZIP)",
-                data=zip_bytes,
-                file_name=current_zip_name,
+                label="📦 Scarica Archivio Cumulativo del Lotto (.ZIP)",
+                data=batch_zip_bytes,
+                file_name=batch_zip_filename,
                 mime="application/zip",
                 type="primary",
                 use_container_width=True,
-                help=f"File: {current_zip_name} (contiene {current_prefix}_rielaborato.md, {current_prefix}_fluida.txt, {current_prefix}_fluida.md, {current_prefix}_report.md)",
+                help=f"Scarica tutti i file generati ({len(successful_res)} lezioni) organizzati in sottocartelle."
             )
-        with col_zip_info:
-            st.info(f"📁 **Nome Archivio ZIP:** `{current_zip_name}`\n\nContiene i file elaborati: `{current_prefix}_rielaborato.md`, `{current_prefix}_fluida.txt`, `{current_prefix}_fluida.md`, `{current_prefix}_report.md`.")
 
-    # Notifica cartella salvata
-    if st.session_state.saved_paths:
-        report_p = st.session_state.saved_paths.get("report_md")
-        if report_p:
-            parent_dir = Path(report_p).parent
-            st.caption(f"📁 **Percorso su disco:** `{parent_dir}`")
+    if failed_res:
+        with st.expander("⚠️ Dettaglio lezioni non completate", expanded=True):
+            for fr in failed_res:
+                st.error(f"Lezione: **{fr.get('topic') or 'Senza titolo'}** (File: `{', '.join(fr.get('files', []))}`) — Errore: {fr.get('error')}")
 
-    tab_rielaborato, tab_fluent = st.tabs([
-        "Rielaborato",
-        "Trascrizione Fluida",
-    ])
+    if successful_res:
+        st.markdown("#### 📖 Esplora Risultati per Lezione")
 
-    # Contesto per eventuale rigenerazione
-    regen_context = extra_context_notes.strip() if extra_context_notes else ""
-    if st.session_state.audio_parts and len(st.session_state.audio_parts) > 1:
-        parts_d = "Struttura delle parti concatenate di questa lezione: " + ", ".join([
-            f"Parte {p['part']} ('{p['name']}', da {p['start_time_str']} a {p['end_time_str']})"
-            for p in st.session_state.audio_parts
-        ])
-        regen_context = f"{regen_context} | {parts_d}" if regen_context else parts_d
+        lesson_names = [
+            f"{i+1}. {r.get('topic') or r.get('prefix')} ({r.get('date').strftime('%d/%m/%Y') if r.get('date') else 'Senza data'})"
+            for i, r in enumerate(successful_res)
+        ]
+        sel_idx = st.selectbox(
+            "Seleziona la lezione da consultare:",
+            options=range(len(successful_res)),
+            format_func=lambda i: lesson_names[i],
+            key="sb_selected_batch_lesson"
+        )
+        cur_lesson = successful_res[sel_idx]
+        cur_prefix = cur_lesson.get("prefix") or "lezione"
 
-    # TAB 1: RIELABORATO
-    with tab_rielaborato:
-        rielab_text = st.session_state.get("rielaborato_text") or st.session_state.get("breakdown_text") or ""
-        if rielab_text:
-            with st.expander("⚙️ Visualizza o modifica le regole prima di rigenerare", expanded=False):
-                col_tab_preset, col_tab_apply = st.columns([3, 1.5])
-                with col_tab_preset:
-                    tab_selected_preset = st.selectbox(
-                        "Carica un profilo di regole:",
-                        options=list(RIELABORATO_RULE_PRESETS.keys()),
-                        index=1 if "Informatica" in effective_rec_type else 0,
-                        key="tab_preset_rules_selector"
-                    )
-                with col_tab_apply:
-                    st.write("")
-                    st.write("")
-                    if st.button("📥 Applica Profilo", key="btn_apply_tab_preset", use_container_width=True):
-                        st.session_state.rielaborato_rules = RIELABORATO_RULE_PRESETS[tab_selected_preset]
-                        if "tab_rules_editor" in st.session_state:
-                            st.session_state.tab_rules_editor = RIELABORATO_RULE_PRESETS[tab_selected_preset]
-                        st.rerun()
-
-                tab_rules_val = st.text_area(
-                    "Regole di creazione applicate:",
-                    value=st.session_state.get("rielaborato_rules", DEFAULT_RIELABORATO_RULES),
-                    key="tab_rules_editor",
-                    height=180,
-                    help="Puoi modificare le regole direttamente qui e premere 'Rigenera Rielaborato' per ottenere una nuova versione personalizzata."
-                )
-                if tab_rules_val != st.session_state.get("rielaborato_rules"):
-                    st.session_state.rielaborato_rules = tab_rules_val
-
-            col_b_act1, col_b_act2 = st.columns([1, 4])
-            with col_b_act1:
+        # Download ZIP singolo della lezione
+        col_single_dl, col_single_info = st.columns([1.5, 2.5])
+        with col_single_dl:
+            single_paths = {k: Path(v) for k, v in cur_lesson.get("saved_paths", {}).items() if Path(v).is_file()}
+            if single_paths:
+                single_zip = create_zip_archive_bytes(single_paths)
                 st.download_button(
-                    label="⬇️ Scarica Rielaborato (.md)",
-                    data=rielab_text,
-                    file_name=f"{current_prefix}_rielaborato.md",
+                    label=f"⬇️ Scarica ZIP Lezione ({cur_prefix}.zip)",
+                    data=single_zip,
+                    file_name=f"{cur_prefix}.zip",
+                    mime="application/zip",
+                    use_container_width=True,
+                    key=f"btn_dl_single_zip_{sel_idx}"
+                )
+        with col_single_info:
+            st.caption(f"📁 Salvati in: `{RIELABORATI_DIR.name}/` • `{TRASCRIZIONI_DIR.name}/` • `{ZIP_DIR.name}/` • `{LOGS_DIR.name}/`")
+
+        # Tabs Rielaborato, Trascrizione Fluida e Log
+        tab_rielab, tab_fluent, tab_log = st.tabs(["📑 Rielaborato", "✍️ Trascrizione Fluida", "📋 Registro Operazioni (log.txt)"])
+
+        with tab_rielab:
+            r_text = cur_lesson.get("rielaborato_text") or ""
+            if r_text:
+                st.download_button(
+                    label="📄 Scarica Rielaborato (.md)",
+                    data=r_text,
+                    file_name=f"{cur_prefix}_rielaborato.md",
                     mime="text/markdown",
+                    key=f"dl_md_{sel_idx}",
                     use_container_width=True,
                 )
-            with col_b_act2:
-                if st.button("🔄 Rigenera Rielaborato"):
-                    with st.spinner("Rigenerazione del rielaborato in corso con le regole configurate..."):
-                        src = st.session_state.fluent_text or st.session_state.raw_text
-                        st.session_state.rielaborato_text = generate_rielaborato(
-                            text=src,
-                            api_key=api_key_input.strip(),
-                            model_name=gemini_model,
-                            recording_type=effective_rec_type,
-                            extra_context=regen_context,
-                            creation_rules=st.session_state.get("rielaborato_rules", DEFAULT_RIELABORATO_RULES),
+                st.caption(f"💡 Il Rielaborato è salvato in `{RIELABORATI_DIR.name}/` (.md). Il PDF è consultabile all'interno del file ZIP in `{ZIP_DIR.name}/`.")
+                if cur_lesson.get("audio_parts") and len(cur_lesson.get("audio_parts")) > 1:
+                    with st.expander(f"🧩 Composizione Lezione ({len(cur_lesson.get('audio_parts'))} parti unificate)", expanded=False):
+                        st.markdown(
+                            "| Parte | File Sorgente | Inizio | Fine | Durata |\n"
+                            "| :---: | :--- | :---: | :---: | :---: |\n" +
+                            "\n".join([f"| **{p['part']}** | `{p['name']}` | {p['start_time_str']} | {p['end_time_str']} | {p['duration_str']} |" for p in cur_lesson.get("audio_parts")])
                         )
-                        st.session_state.breakdown_text = st.session_state.rielaborato_text
-                        st.rerun()
+                st.markdown(r_text, unsafe_allow_html=True)
+            else:
+                st.info("Nessun rielaborato generato per questa lezione.")
 
-            if st.session_state.audio_parts and len(st.session_state.audio_parts) > 1:
-                with st.expander("Riferimento Parti Audio della Lezione", expanded=False):
-                    st.markdown(
-                        "| Parte | File Sorgente | Inizio | Fine | Durata |\n"
-                        "| :---: | :--- | :---: | :---: | :---: |\n" +
-                        "\n".join([f"| **{p['part']}** | `{p['name']}` | {p['start_time_str']} | {p['end_time_str']} | {p['duration_str']} |" for p in st.session_state.audio_parts])
+        with tab_fluent:
+            fl_text = cur_lesson.get("fluent_text") or ""
+            if fl_text:
+                col_f1, col_f2 = st.columns([1, 1])
+                with col_f1:
+                    st.download_button(
+                        label="⬇️ Scarica TXT Fluido",
+                        data=fl_text,
+                        file_name=f"{cur_prefix}_fluida.txt",
+                        mime="text/plain",
+                        key=f"dl_txt_{sel_idx}"
                     )
+                with col_f2:
+                    st.download_button(
+                        label="⬇️ Scarica MD Fluido",
+                        data=f"# Trascrizione Fluida: {cur_prefix}\n\n{fl_text}\n",
+                        file_name=f"{cur_prefix}_fluida.md",
+                        mime="text/markdown",
+                        key=f"dl_fmd_{sel_idx}"
+                    )
+                st.caption(f"💡 La trascrizione fluida è salvata su disco in `{TRASCRIZIONI_DIR.name}/{cur_prefix}_fluida.txt`.")
+                st.text_area("Testo Fluido ed Editoriale:", value=fl_text, height=450, key=f"ta_fl_{sel_idx}")
+            else:
+                st.info("Nessuna trascrizione fluida generata per questa lezione.")
 
-            st.markdown(rielab_text, unsafe_allow_html=True)
-        else:
-            st.info("Nessun rielaborato generato. Seleziona la casella corrispondente e avvia l'elaborazione.")
+        with tab_log:
+            log_p = cur_lesson.get("saved_paths", {}).get("log_txt")
+            log_text_content = ""
+            if log_p and Path(log_p).is_file():
+                log_text_content = Path(log_p).read_text(encoding="utf-8")
+            elif (LOGS_DIR / f"{cur_prefix}_log.txt").is_file():
+                log_text_content = (LOGS_DIR / f"{cur_prefix}_log.txt").read_text(encoding="utf-8")
+            elif (OUTPUT_DIR / f"{cur_prefix}_log.txt").is_file():
+                log_text_content = (OUTPUT_DIR / f"{cur_prefix}_log.txt").read_text(encoding="utf-8")
 
-    # TAB 2: TRASCRIZIONE FLUIDA
-    with tab_fluent:
-        if st.session_state.fluent_text:
-            col_fl_act1, col_fl_act2, col_fl_act3 = st.columns([1, 1, 3])
-            with col_fl_act1:
+            if log_text_content:
                 st.download_button(
-                    label="⬇️ Scarica TXT Fluido",
-                    data=st.session_state.fluent_text,
-                    file_name=f"{current_prefix}_fluida.txt",
+                    label="📋 Scarica Registro Operazioni (log.txt)",
+                    data=log_text_content,
+                    file_name=f"{cur_prefix}_log.txt",
                     mime="text/plain",
+                    key=f"dl_log_{sel_idx}",
                     use_container_width=True,
                 )
-            with col_fl_act2:
-                st.download_button(
-                    label="⬇️ Scarica MD Fluido",
-                    data=f"# Trascrizione Fluida: {current_prefix}\n\n{st.session_state.fluent_text}",
-                    file_name=f"{current_prefix}_fluida.md",
-                    mime="text/markdown",
-                    use_container_width=True,
-                )
-            with col_fl_act3:
-                if st.button("🔄 Rigenera Trascrizione Fluida"):
-                    with st.spinner("Rigenerazione versione fluida in corso..."):
-                        src_fluent = st.session_state.raw_text or st.session_state.fluent_text
-                        st.session_state.fluent_text = correct_transcription_fluent(
-                            text=src_fluent,
-                            api_key=api_key_input.strip(),
-                            model_name=gemini_model,
-                            recording_type=effective_rec_type,
-                            extra_context=regen_context,
-                        )
-                        st.rerun()
-
-            if st.session_state.audio_parts and len(st.session_state.audio_parts) > 1:
-                with st.expander("Riferimento Parti Audio della Lezione", expanded=False):
-                    st.markdown(
-                        "| Parte | File Sorgente | Inizio | Fine | Durata |\n"
-                        "| :---: | :--- | :---: | :---: | :---: |\n" +
-                        "\n".join([f"| **{p['part']}** | `{p['name']}` | {p['start_time_str']} | {p['end_time_str']} | {p['duration_str']} |" for p in st.session_state.audio_parts])
-                    )
-
-            st.text_area("Testo Fluido ed Editoriale (scorrevole per la lettura):", value=st.session_state.fluent_text, height=450)
-        else:
-            st.info("Nessuna trascrizione fluida generata. Seleziona la casella corrispondente e avvia l'elaborazione.")
+                st.text_area("Cronologia e dettagli operazioni:", value=log_text_content, height=450, key=f"ta_log_{sel_idx}")
+            else:
+                st.info("Nessun registro log disponibile per questa lezione.")

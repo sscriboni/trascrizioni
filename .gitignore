@@ -5,6 +5,10 @@
 
 # Trascrizioni e file di output generati
 output/
+audio/
+audio elaborati/
+log/
+logs/
 testo.txt
 
 # Cache Python
