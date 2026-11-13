@@ -511,7 +511,10 @@ def build_rielaborato_instructions(
         "## 3. Sintesi per lo Studio e Domande di Comprensione\n"
         "Breve sezione conclusiva di riepilogo formativo:\n"
         "- Punti fermi concettuali da ricordare per lo studio.\n"
-        "- 4-6 domande aperte di riflessione critica con relativa sintesi della risposta per verificare l'apprendimento."
+        "- 4-6 domande aperte di riflessione critica con relativa sintesi della risposta per verificare l'apprendimento.\n\n"
+        "IMPORTANTE: Il documento deve terminare rigorosamente con la sezione '## 3. Sintesi per lo Studio e Domande di Comprensione'. "
+        "NON inserire alcuna Sezione 4 o Scheda Metrica finale: tutte le statistiche, i conteggi quantitativi e le metriche percentuali "
+        "vengono elaborati ed inseriti automaticamente a valle dal sistema software."
     )
 
 
@@ -577,7 +580,8 @@ def build_rielaborato_notes_instructions(
         "2. Sintetizza i punti fermi concettuali essenziali emersi dall'intera trattazione in una breve lista concisa (punti chiave per lo studio).\n"
         "3. Formula 4-6 domande aperte di riflessione critica con sintetica risposta-guida per verificare l'apprendimento dello studente.\n"
         "4. Concetti chiave in **grassetto**.\n"
-        "5. Nessuna prima persona, nessun riferimento all'oralità o ad audio/registrazioni."
+        "5. Nessuna prima persona, nessun riferimento all'oralità o ad audio/registrazioni.\n"
+        "6. NON inserire alcuna Sezione 4 o Scheda Metrica finale: il tuo output deve terminare con le domande di comprensione."
     )
 
 
@@ -861,12 +865,18 @@ def generate_rielaborato(
             max_output_tokens=8192,
         )
 
-        return generate_content_with_retry_and_fallback(
+        gen_res = generate_content_with_retry_and_fallback(
             client=client,
             primary_model=model_name,
             contents=prompt,
             config=config,
             status_callback=status_callback,
+        )
+        from export_utils import append_metrics_if_missing, strip_existing_metrics_section
+        clean_res = strip_existing_metrics_section(gen_res)
+        return append_metrics_if_missing(
+            rielaborato_text=clean_res,
+            source_text=text,
         )
 
     # Caso 2: Testo lungo (multi-blocco) -> garantisce mantenimento proporzionale per ogni sezione
@@ -969,8 +979,10 @@ def generate_rielaborato(
         status_callback=status_callback,
     )
 
+    from export_utils import append_metrics_if_missing, strip_existing_metrics_section
+
     clean_intro = intro_res.strip()
-    clean_notes = notes_res.strip()
+    clean_notes = strip_existing_metrics_section(notes_res.strip())
     if not clean_notes.startswith("##"):
         clean_notes = f"## 3. Sintesi per lo Studio e Domande di Comprensione\n\n{clean_notes}"
 
@@ -981,7 +993,7 @@ def generate_rielaborato(
         f"{clean_notes}"
     )
 
-    from export_utils import append_metrics_if_missing
+    full_document = strip_existing_metrics_section(full_document)
     full_document = append_metrics_if_missing(
         rielaborato_text=full_document,
         source_text=text,

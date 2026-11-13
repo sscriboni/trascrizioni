@@ -37,13 +37,26 @@ from export_utils import (
     create_batch_zip_archive_bytes,
     create_rielaborato_pdf_bytes,
     move_to_processed_audio,
+    parse_audio_date_time,
+    format_fluent_txt,
+    format_fluent_md,
+    format_header_rielaborato,
+    append_metrics_if_missing,
+    update_existing_processed_documents,
     AUDIO_INPUT_DIR,
     AUDIO_PROCESSED_DIR,
     OUTPUT_DIR,
     RIELABORATI_DIR,
     TRASCRIZIONI_DIR,
+    AUDIO_TTS_DIR,
     ZIP_DIR,
     LOGS_DIR,
+)
+from tts_service import (
+    generate_tts_audio,
+    clean_text_for_tts,
+    AVAILABLE_VOICES,
+    DEFAULT_VOICE,
 )
 from drive_service import (
     download_file_from_google_drive,
@@ -225,13 +238,34 @@ with st.sidebar:
             help="gemini-flash-lite-latest è ultra-veloce e ha altissima disponibilità per evitare l'errore di sovraccarico temporaneo (503).",
         )
 
+    with st.expander("🔊 Sintesi Vocale (Text-to-Speech)", expanded=False):
+        tts_voice = st.selectbox(
+            "Voce Narrante (Edge TTS):",
+            options=list(AVAILABLE_VOICES.keys()),
+            format_func=lambda k: AVAILABLE_VOICES[k],
+            index=0,
+            help="Voci neurali naturali in lingua italiana di alta qualità."
+        )
+        tts_rate = st.select_slider(
+            "Velocità di lettura:",
+            options=["-20%", "-10%", "+0%", "+10%", "+20%", "+30%"],
+            value="+0%",
+            help="Regola la cadenza della voce sintetizzata (+0% velocità naturale)."
+        )
+
     with st.expander("📂 Cartelle di Lavoro", expanded=False):
         st.caption(f"📥 **Input audio:** `{AUDIO_INPUT_DIR.resolve()}`")
         st.caption(f"📦 **Audio elaborati:** `{AUDIO_PROCESSED_DIR.resolve()}`")
         st.caption(f"📑 **Rielaborati (.md):** `{RIELABORATI_DIR.resolve()}`")
         st.caption(f"✍️ **Trascrizioni (.txt):** `{TRASCRIZIONI_DIR.resolve()}`")
+        st.caption(f"🔊 **Audio TTS (.mp3):** `{AUDIO_TTS_DIR.resolve()}`")
         st.caption(f"🗜️ **Archivi (.zip):** `{ZIP_DIR.resolve()}`")
         st.caption(f"📋 **Log:** `{LOGS_DIR.resolve()}`")
+        if st.button("🔄 Aggiorna intestazioni file esistenti", help="Applica retroattivamente durata audio e statistiche sorgente/prodotto a tutti i file già presenti in output/"):
+            with st.spinner("Aggiornamento intestazioni in corso..."):
+                updated = update_existing_processed_documents()
+                st.success(f"Aggiornate intestazioni su {len(updated)} lezioni esistenti!")
+                st.rerun()
 
 # --- AREA PRINCIPALE ---
 st.title("🎙️ Studio Trascrizioni & Analisi Gemini")
@@ -716,7 +750,7 @@ with st.expander("⚙️ Regole di Trascrizione & Rielaborato (personalizzabili 
 st.divider()
 
 # Controlli di esecuzione
-col_btn, col_chk1, col_chk2 = st.columns([1.8, 1.4, 1.4])
+col_btn, col_chk1, col_chk2, col_chk3 = st.columns([1.7, 1.1, 1.1, 1.1])
 
 n_ready = len(configured_lessons)
 btn_label = f"🚀 Avvia Elaborazione del Lotto ({n_ready} lezioni)" if n_ready > 1 else ("🚀 Avvia Elaborazione (1 lezione)" if n_ready == 1 else "🚀 Avvia Elaborazione")
@@ -736,6 +770,12 @@ with col_chk2:
         value=True,
         help="Genera il saggio critico organico e approfondito in prosa fluida (~80% del volume) per studenti."
     )
+with col_chk3:
+    do_tts = st.checkbox(
+        "3. Audio Parlato (TTS)",
+        value=True,
+        help="Crea un file audio MP3 della trascrizione generato con sintesi vocale neurale."
+    )
 
 # ESECUZIONE DELLA PIPELINE MULTI-LEZIONE IN BATCH
 if start_btn:
@@ -743,7 +783,8 @@ if start_btn:
         st.error("Seleziona almeno un file audio per almeno una lezione prima di avviare il processo.")
     else:
         active_key = api_key_input.strip()
-        needs_gemini = ("Gemini Audio" in engine_choice and do_fluent) or do_fluent or do_rielaborato
+        needs_transcription = do_fluent or do_tts
+        needs_gemini = ("Gemini Audio" in engine_choice and needs_transcription) or do_fluent or do_rielaborato
         if needs_gemini and not active_key:
             st.error("È richiesta la Chiave API di Gemini per completare i passaggi selezionati. Inseriscila nella barra laterale.")
         else:
@@ -775,8 +816,23 @@ if start_btn:
                         if len(source_paths) == 1:
                             cur_audio_path = source_paths[0]
                             cur_audio_name = Path(cur_audio_path).name
-                            cur_parts = []
-                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] File audio singolo rilevato: '{cur_audio_name}'")
+                            single_dur = get_media_duration(cur_audio_path)
+                            single_dur_str = format_seconds(single_dur) if single_dur > 0 else ""
+                            cur_parts = [{
+                                "part": 1,
+                                "name": cur_audio_name,
+                                "path": cur_audio_path,
+                                "duration_seconds": single_dur,
+                                "duration_str": single_dur_str,
+                                "start_seconds": 0.0,
+                                "end_seconds": single_dur,
+                                "start_time_str": "00:00:00",
+                                "end_time_str": single_dur_str,
+                            }]
+                            lesson_ops_log.append(
+                                f"[{datetime.datetime.now().strftime('%H:%M:%S')}] File audio singolo rilevato: '{cur_audio_name}'"
+                                + (f" (durata: {single_dur_str})" if single_dur_str else "")
+                            )
                         else:
                             status_box.write(f"🔗 Concatenazione di {len(source_paths)} parti audio...")
                             first_stem = Path(source_paths[0]).stem
@@ -806,7 +862,7 @@ if start_btn:
                         cur_rielab = ""
 
                         # 2. Trascrizione Audio
-                        if do_fluent:
+                        if do_fluent or do_tts:
                             status_box.write(f"🎙️ Trascrizione audio con {engine_choice}...")
                             lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Avvio trascrizione con {engine_choice}...")
                             if "Gemini Audio" in engine_choice:
@@ -827,19 +883,20 @@ if start_btn:
                             raw_w_count = len(cur_raw.split()) if cur_raw else 0
                             lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Trascrizione audio completata ({raw_w_count} parole grezze)")
 
-                            status_box.write(f"✍️ Elaborazione Trascrizione Fluida con {gemini_model}...")
-                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Avvio revisione fluida ed editoriale con {gemini_model}...")
-                            cur_fluent = correct_transcription_fluent(
-                                text=cur_raw,
-                                api_key=active_key,
-                                model_name=gemini_model,
-                                recording_type=effective_rec_type,
-                                extra_context=lesson_extra_context,
-                                custom_rules=st.session_state.get("fluent_rules", DEFAULT_FLUENT_RULES),
-                                status_callback=lambda msg: status_box.write(msg),
-                            )
-                            fl_w_count = len(cur_fluent.split()) if cur_fluent else 0
-                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Trascrizione fluida completata ({fl_w_count} parole)")
+                            if do_fluent:
+                                status_box.write(f"✍️ Elaborazione Trascrizione Fluida con {gemini_model}...")
+                                lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Avvio revisione fluida ed editoriale con {gemini_model}...")
+                                cur_fluent = correct_transcription_fluent(
+                                    text=cur_raw,
+                                    api_key=active_key,
+                                    model_name=gemini_model,
+                                    recording_type=effective_rec_type,
+                                    extra_context=lesson_extra_context,
+                                    custom_rules=st.session_state.get("fluent_rules", DEFAULT_FLUENT_RULES),
+                                    status_callback=lambda msg: status_box.write(msg),
+                                )
+                                fl_w_count = len(cur_fluent.split()) if cur_fluent else 0
+                                lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Trascrizione fluida completata ({fl_w_count} parole)")
 
                         # 3. Generazione del Rielaborato
                         if do_rielaborato:
@@ -860,8 +917,39 @@ if start_btn:
                                 rielab_w_count = len(cur_rielab.split()) if cur_rielab else 0
                                 lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Rielaborato didattico completato ({rielab_w_count} parole)")
 
+                        # 3b. Generazione File Audio (Text to Speech) basato sulla trascrizione
+                        cur_tts_path = None
+                        if do_tts:
+                            text_for_tts = cur_fluent or cur_raw
+                            if text_for_tts:
+                                selected_voice_name = AVAILABLE_VOICES.get(tts_voice, tts_voice)
+                                status_box.write(f"🔊 Generazione audio parlato (TTS) con voce {selected_voice_name}...")
+                                lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Avvio sintesi vocale TTS (voce: '{tts_voice}', velocità: {tts_rate})...")
+                                temp_tts_dir = Path(tempfile.gettempdir()) / "trascrizioni_tts"
+                                temp_tts_dir.mkdir(parents=True, exist_ok=True)
+                                temp_tts_file = str(temp_tts_dir / f"lesson_{idx}_tts.mp3")
+                                try:
+                                    cur_tts_path = generate_tts_audio(
+                                        text=text_for_tts,
+                                        output_path=temp_tts_file,
+                                        voice=tts_voice,
+                                        rate=tts_rate,
+                                        progress_callback=lambda prog, msg: status_box.write(f"🔊 {msg}"),
+                                    )
+                                    dur_tts_str = ""
+                                    if cur_tts_path and Path(cur_tts_path).is_file():
+                                        try:
+                                            dur_tts_sec = get_media_duration(cur_tts_path)
+                                            dur_tts_str = f" (durata: {format_seconds(dur_tts_sec)})"
+                                        except Exception:
+                                            pass
+                                    lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Sintesi vocale completata con successo{dur_tts_str}")
+                                except Exception as e_tts:
+                                    lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] ⚠️ Errore sintesi vocale: {e_tts}")
+                                    status_box.write(f"⚠️ Avviso sintesi vocale non riuscita: {e_tts}")
+
                         # 4. Salvataggio sessione su disco in output/
-                        lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Salvataggio sessione in rielaborati, trascrizioni e archivio ZIP con PDF...")
+                        lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Salvataggio sessione in rielaborati, trascrizioni, audio TTS e archivio ZIP con PDF...")
                         saved = save_transcription_session(
                             original_filename=cur_audio_name,
                             raw_text=cur_raw,
@@ -875,6 +963,7 @@ if start_btn:
                             audio_parts=cur_parts,
                             creation_rules=st.session_state.get("rielaborato_rules"),
                             operations_log=lesson_ops_log,
+                            tts_audio_path=cur_tts_path,
                         )
 
                         # 5. Spostamento file elaborati nella cartella 'audio elaborati'
@@ -900,9 +989,10 @@ if start_btn:
                             "audio_path": cur_audio_path,
                             "audio_name": cur_audio_name,
                             "audio_parts": cur_parts,
-                            "fluent_text": cur_fluent,
-                            "rielaborato_text": cur_rielab,
+                            "fluent_text": Path(saved["fluent_txt"]).read_text(encoding="utf-8") if ("fluent_txt" in saved and Path(saved["fluent_txt"]).is_file()) else cur_fluent,
+                            "rielaborato_text": Path(saved["rielaborato_md"]).read_text(encoding="utf-8") if ("rielaborato_md" in saved and Path(saved["rielaborato_md"]).is_file()) else cur_rielab,
                             "raw_text": cur_raw,
+                            "audio_tts_path": str(saved.get("audio_tts", "")) if "audio_tts" in saved else "",
                             "saved_paths": {k: str(v) for k, v in saved.items()},
                         })
                         status_box.update(label=f"✅ Lezione {idx}/{total_lessons} ({lesson_topic}) completata con successo!", state="complete")
@@ -938,6 +1028,7 @@ if start_btn:
                 st.session_state.audio_date = last_succ.get("date")
                 st.session_state.audio_time = last_succ.get("time")
                 st.session_state.saved_paths = last_succ.get("saved_paths", {})
+                st.session_state.tts_audio_path = last_succ.get("audio_tts_path", "")
                 st.session_state.audio_parts = last_succ.get("audio_parts", [])
 
             # Reset schede lezioni per rimuovere i file appena elaborati
@@ -1017,14 +1108,60 @@ if st.session_state.get("batch_results"):
                     key=f"btn_dl_single_zip_{sel_idx}"
                 )
         with col_single_info:
-            st.caption(f"📁 Salvati in: `{RIELABORATI_DIR.name}/` • `{TRASCRIZIONI_DIR.name}/` • `{ZIP_DIR.name}/` • `{LOGS_DIR.name}/`")
+            st.caption(f"📁 Salvati in: `{RIELABORATI_DIR.name}/` • `{TRASCRIZIONI_DIR.name}/` • `{AUDIO_TTS_DIR.name}/` • `{ZIP_DIR.name}/` • `{LOGS_DIR.name}/`")
 
-        # Tabs Rielaborato, Trascrizione Fluida e Log
-        tab_rielab, tab_fluent, tab_log = st.tabs(["📑 Rielaborato", "✍️ Trascrizione Fluida", "📋 Registro Operazioni (log.txt)"])
+        # Tabs Rielaborato, Trascrizione Fluida, Audio TTS e Log
+        tab_rielab, tab_fluent, tab_tts, tab_log = st.tabs([
+            "📑 Rielaborato",
+            "✍️ Trascrizione Fluida",
+            "🔊 Audio Trascrizione (TTS)",
+            "📋 Registro Operazioni (log.txt)"
+        ])
 
         with tab_rielab:
-            r_text = cur_lesson.get("rielaborato_text") or ""
+            r_file = cur_lesson.get("saved_paths", {}).get("rielaborato_md") or (RIELABORATI_DIR / f"{cur_prefix}_rielaborato.md")
+            if r_file and Path(r_file).is_file():
+                try:
+                    r_text = Path(r_file).read_text(encoding="utf-8")
+                except Exception:
+                    r_text = cur_lesson.get("rielaborato_text") or ""
+            else:
+                r_text = cur_lesson.get("rielaborato_text") or ""
+
             if r_text:
+                hints = [cur_lesson.get("topic"), cur_prefix, cur_lesson.get("audio_name")]
+                _, _, a_dt_str, has_a_dt = parse_audio_date_time(
+                    audio_date=cur_lesson.get("date"),
+                    audio_time=cur_lesson.get("time"),
+                    text_hints=hints,
+                )
+                now_exec = datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+                a_dur_str = ""
+                if cur_lesson.get("audio_parts"):
+                    tot_s = sum(p.get("duration_seconds", 0.0) for p in cur_lesson.get("audio_parts"))
+                    if tot_s > 0:
+                        a_dur_str = format_seconds(tot_s)
+
+                r_text = format_header_rielaborato(
+                    rielaborato_text=r_text,
+                    audio_date_str=a_dt_str,
+                    has_audio_dt=has_a_dt,
+                    proc_dt_str=now_exec,
+                    source_text=cur_lesson.get("fluent_text") or cur_lesson.get("raw_text") or "",
+                    original_filename=cur_lesson.get("audio_name"),
+                    audio_duration_str=a_dur_str,
+                )
+                r_text = append_metrics_if_missing(
+                    rielaborato_text=r_text,
+                    source_text=cur_lesson.get("fluent_text") or cur_lesson.get("raw_text") or "",
+                    original_filename=cur_lesson.get("audio_name"),
+                    audio_duration_str=a_dur_str,
+                    audio_parts=cur_lesson.get("audio_parts"),
+                    audio_date_str=a_dt_str,
+                    has_audio_dt=has_a_dt,
+                    proc_dt_str=now_exec,
+                )
+
                 st.download_button(
                     label="📄 Scarica Rielaborato (.md)",
                     data=r_text,
@@ -1046,13 +1183,57 @@ if st.session_state.get("batch_results"):
                 st.info("Nessun rielaborato generato per questa lezione.")
 
         with tab_fluent:
-            fl_text = cur_lesson.get("fluent_text") or ""
+            fl_file = cur_lesson.get("saved_paths", {}).get("fluent_txt") or (TRASCRIZIONI_DIR / f"{cur_prefix}_fluida.txt")
+            if fl_file and Path(fl_file).is_file():
+                try:
+                    fl_text = Path(fl_file).read_text(encoding="utf-8")
+                except Exception:
+                    fl_text = cur_lesson.get("fluent_text") or ""
+            else:
+                fl_text = cur_lesson.get("fluent_text") or ""
+
             if fl_text:
+                hints = [cur_lesson.get("topic"), cur_prefix, cur_lesson.get("audio_name")]
+                _, _, a_dt_str, has_a_dt = parse_audio_date_time(
+                    audio_date=cur_lesson.get("date"),
+                    audio_time=cur_lesson.get("time"),
+                    text_hints=hints,
+                )
+                now_exec = datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+
+                a_dur_str = ""
+                if cur_lesson.get("audio_parts"):
+                    tot_s = sum(p.get("duration_seconds", 0.0) for p in cur_lesson.get("audio_parts"))
+                    if tot_s > 0:
+                        a_dur_str = format_seconds(tot_s)
+
+                fl_txt_text = format_fluent_txt(
+                    fluent_text=fl_text,
+                    title=cur_lesson.get("topic") or cur_prefix,
+                    audio_date_str=a_dt_str,
+                    has_audio_dt=has_a_dt,
+                    proc_dt_str=now_exec,
+                    audio_duration_str=a_dur_str,
+                    original_filename=cur_lesson.get("audio_name"),
+                    audio_parts=cur_lesson.get("audio_parts"),
+                    raw_text=cur_lesson.get("raw_text"),
+                )
+                fl_md_text = format_fluent_md(
+                    fluent_text=fl_text,
+                    title=cur_lesson.get("topic") or cur_prefix,
+                    audio_date_str=a_dt_str,
+                    has_audio_dt=has_a_dt,
+                    proc_dt_str=now_exec,
+                    audio_duration_str=a_dur_str,
+                    original_filename=cur_lesson.get("audio_name"),
+                    audio_parts=cur_lesson.get("audio_parts"),
+                    raw_text=cur_lesson.get("raw_text"),
+                )
                 col_f1, col_f2 = st.columns([1, 1])
                 with col_f1:
                     st.download_button(
                         label="⬇️ Scarica TXT Fluido",
-                        data=fl_text,
+                        data=fl_txt_text,
                         file_name=f"{cur_prefix}_fluida.txt",
                         mime="text/plain",
                         key=f"dl_txt_{sel_idx}"
@@ -1060,15 +1241,101 @@ if st.session_state.get("batch_results"):
                 with col_f2:
                     st.download_button(
                         label="⬇️ Scarica MD Fluido",
-                        data=f"# Trascrizione Fluida: {cur_prefix}\n\n{fl_text}\n",
+                        data=fl_md_text,
                         file_name=f"{cur_prefix}_fluida.md",
                         mime="text/markdown",
                         key=f"dl_fmd_{sel_idx}"
                     )
                 st.caption(f"💡 La trascrizione fluida è salvata su disco in `{TRASCRIZIONI_DIR.name}/{cur_prefix}_fluida.txt`.")
-                st.text_area("Testo Fluido ed Editoriale:", value=fl_text, height=450, key=f"ta_fl_{sel_idx}")
+                st.text_area("Testo Fluido ed Editoriale:", value=fl_txt_text, height=450, key=f"ta_fl_{sel_idx}")
             else:
                 st.info("Nessuna trascrizione fluida generata per questa lezione.")
+
+        with tab_tts:
+            tts_candidate = cur_lesson.get("saved_paths", {}).get("audio_tts") or (AUDIO_TTS_DIR / f"{cur_prefix}_audio.mp3")
+            tts_p = Path(tts_candidate) if tts_candidate else None
+
+            if tts_p and tts_p.is_file():
+                dur_tts_info = ""
+                try:
+                    dur_sec = get_media_duration(str(tts_p))
+                    dur_tts_info = f" • Durata: **{format_seconds(dur_sec)}**"
+                except Exception:
+                    pass
+                sz_mb = tts_p.stat().st_size / (1024 * 1024)
+
+                st.markdown("#### 🔊 Audio Parlato della Trascrizione (Text-to-Speech)")
+                st.caption(f"Dimensione: **{sz_mb:.1f} MB**{dur_tts_info} • File: `{tts_p.name}`")
+
+                # Ascolto integrato nel browser
+                with open(tts_p, "rb") as f_tts:
+                    audio_bytes = f_tts.read()
+                st.audio(audio_bytes, format="audio/mp3")
+
+                st.download_button(
+                    label=f"⬇️ Scarica File Audio MP3 ({tts_p.name})",
+                    data=audio_bytes,
+                    file_name=tts_p.name,
+                    mime="audio/mpeg",
+                    key=f"dl_tts_audio_{sel_idx}",
+                    use_container_width=True,
+                )
+                st.caption(f"💡 Il file audio è archiviato in `{AUDIO_TTS_DIR.name}/{tts_p.name}` ed è incluso nello ZIP della lezione.")
+            else:
+                st.info("Nessun file audio generato per questa lezione.")
+                # Possibilità di generare l'audio al volo se la trascrizione è disponibile
+                source_for_ondemand = cur_lesson.get("fluent_text") or cur_lesson.get("raw_text")
+                if not source_for_ondemand:
+                    fl_cand = cur_lesson.get("saved_paths", {}).get("fluent_txt") or (TRASCRIZIONI_DIR / f"{cur_prefix}_fluida.txt")
+                    if fl_cand and Path(fl_cand).is_file():
+                        try:
+                            source_for_ondemand = Path(fl_cand).read_text(encoding="utf-8")
+                        except Exception:
+                            pass
+
+                if source_for_ondemand:
+                    st.markdown("---")
+                    st.markdown("##### 🎙️ Genera File Audio (Text-to-Speech) per questa lezione:")
+                    col_ond_1, col_ond_2 = st.columns([2, 1])
+                    with col_ond_1:
+                        ondemand_voice = st.selectbox(
+                            "Voce narrante per la sintesi:",
+                            options=list(AVAILABLE_VOICES.keys()),
+                            format_func=lambda k: AVAILABLE_VOICES[k],
+                            index=0,
+                            key=f"sb_ondemand_voice_{sel_idx}"
+                        )
+                    with col_ond_2:
+                        st.write("")
+                        st.write("")
+                        gen_now_btn = st.button("🔊 Genera Audio Ora", key=f"btn_gen_ondemand_{sel_idx}", use_container_width=True)
+
+                    if gen_now_btn:
+                        with st.spinner("Generazione audio parlato con sintesi vocale in corso..."):
+                            try:
+                                dest_mp3 = AUDIO_TTS_DIR / f"{cur_prefix}_audio.mp3"
+                                generate_tts_audio(
+                                    text=source_for_ondemand,
+                                    output_path=str(dest_mp3),
+                                    voice=ondemand_voice,
+                                    rate=tts_rate,
+                                )
+                                if "saved_paths" not in cur_lesson:
+                                    cur_lesson["saved_paths"] = {}
+                                cur_lesson["saved_paths"]["audio_tts"] = str(dest_mp3)
+                                # Aggiunge anche allo zip se presente
+                                zip_p = cur_lesson.get("saved_paths", {}).get("zip") or (ZIP_DIR / f"{cur_prefix}.zip")
+                                if zip_p and Path(zip_p).is_file():
+                                    try:
+                                        import zipfile
+                                        with zipfile.ZipFile(zip_p, "a") as zf:
+                                            zf.write(dest_mp3, arcname=dest_mp3.name)
+                                    except Exception:
+                                        pass
+                                st.success(f"File audio creato con successo: `{dest_mp3.name}`!")
+                                st.rerun()
+                            except Exception as ex_ond:
+                                st.error(f"Errore durante la generazione dell'audio TTS: {ex_ond}")
 
         with tab_log:
             log_p = cur_lesson.get("saved_paths", {}).get("log_txt")

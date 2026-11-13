@@ -73,6 +73,22 @@ def transcribe_media(
     srt_out.write_text("\n".join(srt_lines), encoding="utf-8")
     print(f"Salvataggio sottotitoli completato: {srt_out.name}")
 
+    # Salvataggio file Audio TTS (Text to Speech basato sulla trascrizione)
+    try:
+        from tts_service import generate_tts_audio
+        audio_tts_out = path.with_name(f"{path.stem}_audio_tts.mp3")
+        full_text = "\n".join(txt_lines)
+        if full_text.strip():
+            print(f"\nAvvio sintesi vocale (Text to Speech)...")
+            generate_tts_audio(
+                text=full_text,
+                output_path=str(audio_tts_out),
+                progress_callback=lambda p, msg: print(f"[{int(p*100):02d}%] {msg}")
+            )
+            print(f"Salvataggio audio TTS completato: {audio_tts_out.name}")
+    except Exception as e_tts:
+        print(f"[Warning] Impossibile generare file audio TTS: {e_tts}")
+
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("Uso: python trascrivi.py percorso_file.mp3 [altro_file1.mp3 altro_file2.mp3 ...]")

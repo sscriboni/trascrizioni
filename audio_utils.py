@@ -208,7 +208,7 @@ def concatenate_audio_files(
 
 def split_audio_into_chunks(
     input_path: str,
-    max_chunk_duration_sec: float = 1800.0,
+    max_chunk_duration_sec: float = 1200.0,
     output_format: str = "mp3",
     sample_rate: int = 44100,
     bitrate: int = 64000,
@@ -216,10 +216,10 @@ def split_audio_into_chunks(
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> List[Dict]:
     """
-    Divide un file audio o video lungo in segmenti contigui (default ~30 minuti)
+    Divide un file audio o video lungo in segmenti contigui (default ~20 minuti)
     in un unico passaggio sequenziale (single-pass streaming) con PyAV.
     
-    Se la durata totale è inferiore o uguale a max_chunk_duration_sec + 300s (es. <= 35 minuti),
+    Se la durata totale è inferiore o uguale a max_chunk_duration_sec + 120s (es. <= 22 minuti),
     restituisce direttamente il file originale senza divisione.
     
     Ritorna una lista di dizionari con i metadati dei segmenti:
@@ -229,10 +229,10 @@ def split_audio_into_chunks(
             "total_chunks": 3,
             "path": "/percorso/chunk_001.mp3",
             "start_seconds": 0.0,
-            "end_seconds": 1800.0,
-            "duration_seconds": 1800.0,
+            "end_seconds": 1200.0,
+            "duration_seconds": 1200.0,
             "start_time_str": "00:00",
-            "end_time_str": "30:00",
+            "end_time_str": "20:00",
             "is_temp": True
         },
         ...
@@ -244,8 +244,8 @@ def split_audio_into_chunks(
 
     total_duration = get_media_duration(str(in_p))
 
-    # Se rientra nel margine di sicurezza (entro 35 minuti), non suddividere
-    if total_duration <= (max_chunk_duration_sec + 300.0) and total_duration > 0:
+    # Se rientra nel margine di sicurezza (entro 22 minuti), non suddividere
+    if total_duration <= (max_chunk_duration_sec + 120.0) and total_duration > 0:
         return [{
             "chunk_index": 1,
             "total_chunks": 1,

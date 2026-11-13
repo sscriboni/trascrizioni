@@ -297,13 +297,13 @@ def transcribe_gemini_audio(
     model_name: str = "gemini-flash-lite-latest",
     recording_type: str = "Generale",
     extra_context: str = "",
-    max_chunk_duration_sec: float = 1800.0,
+    max_chunk_duration_sec: float = 1200.0,
     progress_callback: Optional[Callable[[float, str], None]] = None
 ) -> Tuple[str, str, List[Dict]]:
     """
     Trascrive un file audio utilizzando Google Gemini Audio API (tramite File API).
-    Per file di durata estesa (> 35 minuti), applica automaticamente la suddivisione in segmenti
-    da ~30 minuti con PyAV e riallineamento dei timestamp per evitare qualsiasi troncamento
+    Per file di durata estesa (> 22 minuti), applica automaticamente la suddivisione in segmenti
+    da ~20 minuti con PyAV e riallineamento dei timestamp per evitare qualsiasi troncamento
     o omissione da limite token di output.
     """
     from google import genai
@@ -324,7 +324,7 @@ def transcribe_gemini_audio(
     try:
         dur_sec = get_media_duration(upload_path)
 
-        # Se l'audio supera ~35 minuti (max_chunk_duration_sec + 300s), dividi in segmenti
+        # Se l'audio supera ~22 minuti (max_chunk_duration_sec + 120s), dividi in segmenti
         chunks = split_audio_into_chunks(
             input_path=upload_path,
             max_chunk_duration_sec=max_chunk_duration_sec,
