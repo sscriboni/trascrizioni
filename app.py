@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import datetime
 import tempfile
 from pathlib import Path
@@ -69,6 +70,19 @@ from audio_utils import (
     get_media_info,
     get_media_duration,
 )
+
+def format_elapsed(seconds: float) -> str:
+    """Formatta una durata in secondi in formato leggibile (es. '12.4s', '2m 15s', '1h 04m 10s')."""
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    total_sec = int(round(seconds))
+    hrs = total_sec // 3600
+    mins = (total_sec % 3600) // 60
+    secs = total_sec % 60
+    if hrs > 0:
+        return f"{hrs}h {mins:02d}m {secs:02d}s"
+    return f"{mins}m {secs:02d}s"
+
 
 st.set_page_config(
     page_title="Studio Trascrizioni & Analisi Gemini",
@@ -229,13 +243,16 @@ with st.sidebar:
         gemini_model = st.selectbox(
             "Modello Gemini:",
             options=[
-                "gemini-flash-lite-latest",
                 "gemini-3.5-flash-lite",
-                "gemini-flash-latest",
-                "gemini-pro-latest",
+                "gemini-3.1-flash-lite",
+                "gemini-2.5-flash-lite",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash",
+                "gemini-2.5-flash",
+                "gemini-2.5-pro",
             ],
             index=0,
-            help="gemini-flash-lite-latest è ultra-veloce e ha altissima disponibilità per evitare l'errore di sovraccarico temporaneo (503).",
+            help="gemini-3.5-flash-lite è ultra-veloce, compatibile con l'API stabile v1 e ha altissima disponibilità per evitare l'errore di sovraccarico temporaneo (503).",
         )
 
     with st.expander("🔊 Sintesi Vocale (Text-to-Speech)", expanded=False):
@@ -750,7 +767,7 @@ with st.expander("⚙️ Regole di Trascrizione & Rielaborato (personalizzabili 
 st.divider()
 
 # Controlli di esecuzione
-col_btn, col_chk1, col_chk2, col_chk3 = st.columns([1.7, 1.1, 1.1, 1.1])
+col_btn, col_chk1, col_chk2, col_chk3, col_chk4 = st.columns([1.8, 1.15, 0.95, 1.05, 1.0])
 
 n_ready = len(configured_lessons)
 btn_label = f"🚀 Avvia Elaborazione del Lotto ({n_ready} lezioni)" if n_ready > 1 else ("🚀 Avvia Elaborazione (1 lezione)" if n_ready == 1 else "🚀 Avvia Elaborazione")
@@ -767,14 +784,20 @@ with col_chk1:
 with col_chk2:
     do_rielaborato = st.checkbox(
         "2. Rielaborato",
-        value=True,
-        help="Genera il saggio critico organico e approfondito in prosa fluida (~80% del volume) per studenti."
+        value=False,
+        help="Opzionale: genera il saggio critico organico e approfondito in prosa fluida (~80% del volume) per studenti."
     )
 with col_chk3:
     do_tts = st.checkbox(
-        "3. Audio Parlato (TTS)",
-        value=True,
-        help="Crea un file audio MP3 della trascrizione generato con sintesi vocale neurale."
+        "3. Audio (TTS)",
+        value=False,
+        help="Opzionale: crea un file audio MP3 della trascrizione generato con sintesi vocale neurale."
+    )
+with col_chk4:
+    do_zip = st.checkbox(
+        "4. Archivio ZIP",
+        value=False,
+        help="Opzionale: crea l'archivio ZIP completo (con PDF del rielaborato se generato, report e log) in output/zip/."
     )
 
 # ESECUZIONE DELLA PIPELINE MULTI-LEZIONE IN BATCH
@@ -783,13 +806,14 @@ if start_btn:
         st.error("Seleziona almeno un file audio per almeno una lezione prima di avviare il processo.")
     else:
         active_key = api_key_input.strip()
-        needs_transcription = do_fluent or do_tts
+        needs_transcription = do_fluent or do_tts or do_rielaborato
         needs_gemini = ("Gemini Audio" in engine_choice and needs_transcription) or do_fluent or do_rielaborato
         if needs_gemini and not active_key:
             st.error("È richiesta la Chiave API di Gemini per completare i passaggi selezionati. Inseriscila nella barra laterale.")
         else:
             total_lessons = len(configured_lessons)
             batch_results = []
+            batch_t0 = time.perf_counter()
 
             prog_master = st.progress(0.0)
             status_master = st.empty()
@@ -800,6 +824,8 @@ if start_btn:
                 lesson_date = lesson.get("date")
                 lesson_time = lesson.get("time")
                 source_type = lesson.get("source_type", "local")
+                lesson_t0 = time.perf_counter()
+                timings = {}
 
                 status_master.markdown(f"### ⏳ Elaborazione Lezione {idx}/{total_lessons}: **{lesson_topic}**")
 
@@ -834,6 +860,7 @@ if start_btn:
                                 + (f" (durata: {single_dur_str})" if single_dur_str else "")
                             )
                         else:
+                            t_step = time.perf_counter()
                             status_box.write(f"🔗 Concatenazione di {len(source_paths)} parti audio...")
                             first_stem = Path(source_paths[0]).stem
                             temp_concat_dir = Path(tempfile.gettempdir()) / "trascrizioni_batch_concat"
@@ -845,7 +872,9 @@ if start_btn:
                                 output_format="mp3"
                             )
                             cur_audio_name = f"{first_stem}_lezione_unificata.mp3"
-                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Concatenazione PyAV completata: {len(cur_parts)} parti unificate -> '{cur_audio_name}'")
+                            timings["Concatenazione audio"] = time.perf_counter() - t_step
+                            status_box.write(f"⏱️ Concatenazione completata in {format_elapsed(timings['Concatenazione audio'])}")
+                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Concatenazione PyAV completata in {format_elapsed(timings['Concatenazione audio'])}: {len(cur_parts)} parti unificate -> '{cur_audio_name}'")
 
                         # Contesto extra arricchito con dettagli parti
                         lesson_extra_context = extra_context_notes.strip() if extra_context_notes else ""
@@ -862,7 +891,8 @@ if start_btn:
                         cur_rielab = ""
 
                         # 2. Trascrizione Audio
-                        if do_fluent or do_tts:
+                        if do_fluent or do_tts or do_rielaborato:
+                            t_step = time.perf_counter()
                             status_box.write(f"🎙️ Trascrizione audio con {engine_choice}...")
                             lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Avvio trascrizione con {engine_choice}...")
                             if "Gemini Audio" in engine_choice:
@@ -880,10 +910,13 @@ if start_btn:
                                     model_size=whisper_model,
                                     progress_callback=lambda prog, msg: status_box.write(f"🎙️ {msg}"),
                                 )
+                            timings["Trascrizione audio (ASR)"] = time.perf_counter() - t_step
                             raw_w_count = len(cur_raw.split()) if cur_raw else 0
-                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Trascrizione audio completata ({raw_w_count} parole grezze)")
+                            status_box.write(f"⏱️ Trascrizione audio completata in {format_elapsed(timings['Trascrizione audio (ASR)'])}")
+                            lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Trascrizione audio completata in {format_elapsed(timings['Trascrizione audio (ASR)'])} ({raw_w_count} parole grezze)")
 
                             if do_fluent:
+                                t_step = time.perf_counter()
                                 status_box.write(f"✍️ Elaborazione Trascrizione Fluida con {gemini_model}...")
                                 lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Avvio revisione fluida ed editoriale con {gemini_model}...")
                                 cur_fluent = correct_transcription_fluent(
@@ -895,13 +928,16 @@ if start_btn:
                                     custom_rules=st.session_state.get("fluent_rules", DEFAULT_FLUENT_RULES),
                                     status_callback=lambda msg: status_box.write(msg),
                                 )
+                                timings["Trascrizione fluida"] = time.perf_counter() - t_step
                                 fl_w_count = len(cur_fluent.split()) if cur_fluent else 0
-                                lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Trascrizione fluida completata ({fl_w_count} parole)")
+                                status_box.write(f"⏱️ Trascrizione fluida completata in {format_elapsed(timings['Trascrizione fluida'])}")
+                                lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Trascrizione fluida completata in {format_elapsed(timings['Trascrizione fluida'])} ({fl_w_count} parole)")
 
                         # 3. Generazione del Rielaborato
                         if do_rielaborato:
                             source_for_rielab = cur_fluent or cur_raw
                             if source_for_rielab:
+                                t_step = time.perf_counter()
                                 status_box.write(f"📑 Redazione Rielaborato (saggio critico organico) con {gemini_model}...")
                                 active_preset_label = st.session_state.get("active_rielaborato_preset", "Default")
                                 lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Avvio redazione Rielaborato con {gemini_model} (preset: '{active_preset_label}')...")
@@ -914,14 +950,17 @@ if start_btn:
                                     creation_rules=st.session_state.get("rielaborato_rules", DEFAULT_RIELABORATO_RULES),
                                     status_callback=lambda msg: status_box.write(msg),
                                 )
+                                timings["Rielaborato"] = time.perf_counter() - t_step
                                 rielab_w_count = len(cur_rielab.split()) if cur_rielab else 0
-                                lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Rielaborato didattico completato ({rielab_w_count} parole)")
+                                status_box.write(f"⏱️ Rielaborato completato in {format_elapsed(timings['Rielaborato'])}")
+                                lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Rielaborato didattico completato in {format_elapsed(timings['Rielaborato'])} ({rielab_w_count} parole)")
 
                         # 3b. Generazione File Audio (Text to Speech) basato sulla trascrizione
                         cur_tts_path = None
                         if do_tts:
                             text_for_tts = cur_fluent or cur_raw
                             if text_for_tts:
+                                t_step = time.perf_counter()
                                 selected_voice_name = AVAILABLE_VOICES.get(tts_voice, tts_voice)
                                 status_box.write(f"🔊 Generazione audio parlato (TTS) con voce {selected_voice_name}...")
                                 lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Avvio sintesi vocale TTS (voce: '{tts_voice}', velocità: {tts_rate})...")
@@ -936,6 +975,7 @@ if start_btn:
                                         rate=tts_rate,
                                         progress_callback=lambda prog, msg: status_box.write(f"🔊 {msg}"),
                                     )
+                                    timings["Audio parlato (TTS)"] = time.perf_counter() - t_step
                                     dur_tts_str = ""
                                     if cur_tts_path and Path(cur_tts_path).is_file():
                                         try:
@@ -943,13 +983,22 @@ if start_btn:
                                             dur_tts_str = f" (durata: {format_seconds(dur_tts_sec)})"
                                         except Exception:
                                             pass
-                                    lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Sintesi vocale completata con successo{dur_tts_str}")
+                                    status_box.write(f"⏱️ Sintesi vocale completata in {format_elapsed(timings['Audio parlato (TTS)'])}")
+                                    lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Sintesi vocale completata in {format_elapsed(timings['Audio parlato (TTS)'])}{dur_tts_str}")
                                 except Exception as e_tts:
                                     lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] ⚠️ Errore sintesi vocale: {e_tts}")
                                     status_box.write(f"⚠️ Avviso sintesi vocale non riuscita: {e_tts}")
 
                         # 4. Salvataggio sessione su disco in output/
-                        lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Salvataggio sessione in rielaborati, trascrizioni, audio TTS e archivio ZIP con PDF...")
+                        t_save = time.perf_counter()
+                        save_targets = ["trascrizioni", "log"]
+                        if do_rielaborato and cur_rielab:
+                            save_targets.insert(0, "rielaborati")
+                        if cur_tts_path:
+                            save_targets.append("audio TTS")
+                        if do_zip:
+                            save_targets.append("archivio ZIP con PDF")
+                        lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Salvataggio sessione in {', '.join(save_targets)}...")
                         saved = save_transcription_session(
                             original_filename=cur_audio_name,
                             raw_text=cur_raw,
@@ -961,9 +1010,10 @@ if start_btn:
                             audio_date=lesson_date,
                             audio_time=lesson_time,
                             audio_parts=cur_parts,
-                            creation_rules=st.session_state.get("rielaborato_rules"),
+                            creation_rules=st.session_state.get("rielaborato_rules") if do_rielaborato else None,
                             operations_log=lesson_ops_log,
                             tts_audio_path=cur_tts_path,
+                            create_zip=do_zip,
                         )
 
                         # 5. Spostamento file elaborati nella cartella 'audio elaborati'
@@ -971,6 +1021,9 @@ if start_btn:
                         if moved:
                             status_box.write(f"📦 Archiviati {len(moved)} file in `{AUDIO_PROCESSED_DIR.name}`.")
                             lesson_ops_log.append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Archiviati {len(moved)} file sorgente in '{AUDIO_PROCESSED_DIR.name}'")
+
+                        timings["Salvataggio e archiviazione"] = time.perf_counter() - t_save
+                        timings["Totale lezione"] = time.perf_counter() - lesson_t0
 
                         prefix = generate_base_prefix(
                             original_filename=cur_audio_name,
@@ -994,8 +1047,10 @@ if start_btn:
                             "raw_text": cur_raw,
                             "audio_tts_path": str(saved.get("audio_tts", "")) if "audio_tts" in saved else "",
                             "saved_paths": {k: str(v) for k, v in saved.items()},
+                            "create_zip": do_zip,
+                            "timings": timings,
                         })
-                        status_box.update(label=f"✅ Lezione {idx}/{total_lessons} ({lesson_topic}) completata con successo!", state="complete")
+                        status_box.update(label=f"✅ Lezione {idx}/{total_lessons} ({lesson_topic}) completata in {format_elapsed(timings['Totale lezione'])}!", state="complete")
 
                     except Exception as e:
                         status_box.update(label=f"❌ Errore nella Lezione {idx}/{total_lessons} ({lesson_topic}): {str(e)}", state="error")
@@ -1007,14 +1062,17 @@ if start_btn:
                             "time": lesson_time,
                             "files": lesson_files,
                             "error": str(e),
+                            "elapsed": time.perf_counter() - lesson_t0,
                         })
                         # I file NON vengono spostati se c'è stato un errore!
 
                 prog_master.progress(idx / total_lessons)
 
+            batch_elapsed = time.perf_counter() - batch_t0
             st.session_state.batch_results = batch_results
+            st.session_state.batch_elapsed = batch_elapsed
             succ_count = sum(1 for r in batch_results if r.get("success"))
-            status_master.markdown(f"### 🎉 Lotto terminato: **{succ_count} su {total_lessons}** lezioni elaborate con successo!")
+            status_master.markdown(f"### 🎉 Lotto terminato in **{format_elapsed(batch_elapsed)}**: **{succ_count} su {total_lessons}** lezioni elaborate con successo!")
 
             # Aggiorna lo stato globale con l'ultima lezione per retrocompatibilità
             if succ_count > 0:
@@ -1053,13 +1111,17 @@ if st.session_state.get("batch_results"):
 
     st.subheader("🎉 Risultati Elaborazione Lotto")
 
-    col_m1, col_m2, col_m3 = st.columns([1.2, 1.2, 2.5])
+    col_m1, col_m2, col_m_time, col_m3 = st.columns([1.0, 0.9, 1.1, 2.3])
     with col_m1:
         st.metric("✅ Lezioni Riuscite", len(successful_res))
     with col_m2:
         st.metric("❌ Errori", len(failed_res))
+    with col_m_time:
+        batch_elapsed_val = st.session_state.get("batch_elapsed")
+        if batch_elapsed_val is not None:
+            st.metric("⏱️ Tempo Totale", format_elapsed(batch_elapsed_val))
     with col_m3:
-        if successful_res:
+        if successful_res and any(r.get("create_zip", "zip" in r.get("saved_paths", {})) for r in successful_res):
             batch_zip_bytes = create_batch_zip_archive_bytes(successful_res)
             batch_zip_filename = f"lotto_lezioni_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
             st.download_button(
@@ -1093,22 +1155,54 @@ if st.session_state.get("batch_results"):
         cur_lesson = successful_res[sel_idx]
         cur_prefix = cur_lesson.get("prefix") or "lezione"
 
-        # Download ZIP singolo della lezione
-        col_single_dl, col_single_info = st.columns([1.5, 2.5])
-        with col_single_dl:
-            single_paths = {k: Path(v) for k, v in cur_lesson.get("saved_paths", {}).items() if Path(v).is_file()}
-            if single_paths:
-                single_zip = create_zip_archive_bytes(single_paths)
-                st.download_button(
-                    label=f"⬇️ Scarica ZIP Lezione ({cur_prefix}.zip)",
-                    data=single_zip,
-                    file_name=f"{cur_prefix}.zip",
-                    mime="application/zip",
-                    use_container_width=True,
-                    key=f"btn_dl_single_zip_{sel_idx}"
-                )
-        with col_single_info:
-            st.caption(f"📁 Salvati in: `{RIELABORATI_DIR.name}/` • `{TRASCRIZIONI_DIR.name}/` • `{AUDIO_TTS_DIR.name}/` • `{ZIP_DIR.name}/` • `{LOGS_DIR.name}/`")
+        # Download ZIP singolo della lezione (se richiesto)
+        saved_paths_cur = cur_lesson.get("saved_paths", {})
+        has_single_zip = "zip" in saved_paths_cur or cur_lesson.get("create_zip", False)
+        saved_dirs = []
+        if "rielaborato_md" in saved_paths_cur:
+            saved_dirs.append(f"`{RIELABORATI_DIR.name}/`")
+        if "fluent_txt" in saved_paths_cur:
+            saved_dirs.append(f"`{TRASCRIZIONI_DIR.name}/`")
+        if "audio_tts" in saved_paths_cur:
+            saved_dirs.append(f"`{AUDIO_TTS_DIR.name}/`")
+        if "zip" in saved_paths_cur:
+            saved_dirs.append(f"`{ZIP_DIR.name}/`")
+        if "log_txt" in saved_paths_cur:
+            saved_dirs.append(f"`{LOGS_DIR.name}/`")
+        saved_dirs_str = " • ".join(saved_dirs) if saved_dirs else f"`{OUTPUT_DIR.name}/`"
+
+        if has_single_zip:
+            col_single_dl, col_single_info = st.columns([1.5, 2.5])
+            with col_single_dl:
+                single_paths = {k: Path(v) for k, v in saved_paths_cur.items() if Path(v).is_file()}
+                if single_paths:
+                    single_zip = create_zip_archive_bytes(single_paths)
+                    st.download_button(
+                        label=f"⬇️ Scarica ZIP Lezione ({cur_prefix}.zip)",
+                        data=single_zip,
+                        file_name=f"{cur_prefix}.zip",
+                        mime="application/zip",
+                        use_container_width=True,
+                        key=f"btn_dl_single_zip_{sel_idx}"
+                    )
+            with col_single_info:
+                st.caption(f"📁 Salvati in: {saved_dirs_str}")
+        else:
+            st.caption(f"📁 Salvati in: {saved_dirs_str}")
+
+        # Tempistiche di elaborazione della lezione
+        lesson_timings = cur_lesson.get("timings")
+        if lesson_timings:
+            tot_t = lesson_timings.get("Totale lezione")
+            tot_label = f" — Totale: **{format_elapsed(tot_t)}**" if tot_t is not None else ""
+            with st.container(border=True):
+                st.markdown(f"⏱️ **Tempistiche di elaborazione**{tot_label}")
+                step_items = [(k, v) for k, v in lesson_timings.items() if k != "Totale lezione"]
+                if step_items:
+                    t_cols = st.columns(len(step_items))
+                    for col_t, (step_name, step_sec) in zip(t_cols, step_items):
+                        with col_t:
+                            col_t.metric(step_name, format_elapsed(step_sec))
 
         # Tabs Rielaborato, Trascrizione Fluida, Audio TTS e Log
         tab_rielab, tab_fluent, tab_tts, tab_log = st.tabs([
@@ -1170,7 +1264,10 @@ if st.session_state.get("batch_results"):
                     key=f"dl_md_{sel_idx}",
                     use_container_width=True,
                 )
-                st.caption(f"💡 Il Rielaborato è salvato in `{RIELABORATI_DIR.name}/` (.md). Il PDF è consultabile all'interno del file ZIP in `{ZIP_DIR.name}/`.")
+                if "zip" in saved_paths_cur:
+                    st.caption(f"💡 Il Rielaborato è salvato in `{RIELABORATI_DIR.name}/` (.md). Il PDF è consultabile all'interno del file ZIP in `{ZIP_DIR.name}/`.")
+                else:
+                    st.caption(f"💡 Il Rielaborato è salvato in `{RIELABORATI_DIR.name}/` (.md).")
                 if cur_lesson.get("audio_parts") and len(cur_lesson.get("audio_parts")) > 1:
                     with st.expander(f"🧩 Composizione Lezione ({len(cur_lesson.get('audio_parts'))} parti unificate)", expanded=False):
                         st.markdown(
@@ -1280,7 +1377,10 @@ if st.session_state.get("batch_results"):
                     key=f"dl_tts_audio_{sel_idx}",
                     use_container_width=True,
                 )
-                st.caption(f"💡 Il file audio è archiviato in `{AUDIO_TTS_DIR.name}/{tts_p.name}` ed è incluso nello ZIP della lezione.")
+                if "zip" in saved_paths_cur:
+                    st.caption(f"💡 Il file audio è archiviato in `{AUDIO_TTS_DIR.name}/{tts_p.name}` ed è incluso nello ZIP della lezione.")
+                else:
+                    st.caption(f"💡 Il file audio è archiviato in `{AUDIO_TTS_DIR.name}/{tts_p.name}`.")
             else:
                 st.info("Nessun file audio generato per questa lezione.")
                 # Possibilità di generare l'audio al volo se la trascrizione è disponibile

@@ -28,10 +28,14 @@ def save_api_key(key: str) -> None:
     os.environ["GEMINI_API_KEY"] = cleaned
 
 
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
 FALLBACK_MODELS = [
-    "gemini-flash-lite-latest",
     "gemini-3.5-flash-lite",
-    "gemini-flash-latest",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-2.5-flash",
 ]
 
 
@@ -106,7 +110,7 @@ def generate_content_with_retry_and_fallback(
 def correct_transcription(
     raw_text: str,
     api_key: Optional[str] = None,
-    model_name: str = "gemini-flash-lite-latest",
+    model_name: str = DEFAULT_GEMINI_MODEL,
     status_callback: Optional[Callable[[str], None]] = None,
 ) -> str:
     """
@@ -655,7 +659,7 @@ def split_text_into_chunks(text: str, max_chars: int = 7000) -> list[str]:
 def correct_transcription_faithful(
     raw_text: str,
     api_key: Optional[str] = None,
-    model_name: str = "gemini-flash-lite-latest",
+    model_name: str = DEFAULT_GEMINI_MODEL,
     recording_type: str = "Generale",
     extra_context: str = "",
     status_callback: Optional[Callable[[str], None]] = None,
@@ -718,7 +722,7 @@ def correct_transcription_faithful(
 def correct_transcription_fluent(
     text: str,
     api_key: Optional[str] = None,
-    model_name: str = "gemini-flash-lite-latest",
+    model_name: str = DEFAULT_GEMINI_MODEL,
     recording_type: str = "Generale",
     extra_context: str = "",
     custom_rules: Optional[str] = None,
@@ -786,7 +790,7 @@ def correct_transcription_fluent(
 def correct_transcription(
     raw_text: str,
     api_key: Optional[str] = None,
-    model_name: str = "gemini-flash-lite-latest",
+    model_name: str = DEFAULT_GEMINI_MODEL,
     recording_type: str = "Generale",
     extra_context: str = "",
     status_callback: Optional[Callable[[str], None]] = None,
@@ -805,7 +809,7 @@ def correct_transcription(
 def generate_rielaborato(
     text: str,
     api_key: Optional[str] = None,
-    model_name: str = "gemini-flash-lite-latest",
+    model_name: str = DEFAULT_GEMINI_MODEL,
     recording_type: str = "Generale",
     extra_context: str = "",
     creation_rules: Optional[str] = None,
@@ -1005,7 +1009,7 @@ def generate_rielaborato(
 def generate_topic_breakdown(
     text: str,
     api_key: Optional[str] = None,
-    model_name: str = "gemini-flash-lite-latest",
+    model_name: str = DEFAULT_GEMINI_MODEL,
     recording_type: str = "Generale",
     extra_context: str = "",
     creation_rules: Optional[str] = None,

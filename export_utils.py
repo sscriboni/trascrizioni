@@ -1156,6 +1156,7 @@ def save_transcription_session(
     creation_rules: Optional[str] = None,
     operations_log: Optional[List[str]] = None,
     tts_audio_path: Optional[str] = None,
+    create_zip: bool = True,
 ) -> Dict[str, Path]:
     """
     Salva i file generati nelle rispettive cartelle di output:
@@ -1184,9 +1185,12 @@ def save_transcription_session(
     proc_dt_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
 
     # Assicura le cartelle di destinazione pulite
-    RIELABORATI_DIR.mkdir(parents=True, exist_ok=True)
-    TRASCRIZIONI_DIR.mkdir(parents=True, exist_ok=True)
-    ZIP_DIR.mkdir(parents=True, exist_ok=True)
+    if final_rielaborato:
+        RIELABORATI_DIR.mkdir(parents=True, exist_ok=True)
+    if fluent_text:
+        TRASCRIZIONI_DIR.mkdir(parents=True, exist_ok=True)
+    if create_zip:
+        ZIP_DIR.mkdir(parents=True, exist_ok=True)
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
     saved_files: Dict[str, Path] = {}
@@ -1265,7 +1269,7 @@ def save_transcription_session(
             zip_files_to_pack[tmp_rielab_md.name] = tmp_rielab_md
 
             # Generazione PDF del rielaborato (destinato SOLO allo ZIP)
-            if REPORTLAB_AVAILABLE:
+            if create_zip and REPORTLAB_AVAILABLE:
                 try:
                     tmp_rielab_pdf = tmp_dir / f"{prefix}_rielaborato.pdf"
                     convert_rielaborato_markdown_to_pdf(
@@ -1289,75 +1293,76 @@ def save_transcription_session(
             tmp_faith = tmp_dir / f"{prefix}_fedele.txt"
             tmp_faith.write_text(final_faithful, encoding="utf-8")
 
-        # 3. Report Completo Unificato
-        tmp_report = tmp_dir / f"{prefix}_report.md"
-        type_info = f"- **Tipologia Registrazione:** {recording_type}\n" if recording_type else ""
-        topic_info = f"- **Argomento:** {topic}\n" if topic else ""
-        date_info = (
-            f"- **Data/Ora registrazione:** {audio_dt_str}\n"
-            if has_audio_dt
-            else "- **Data/Ora registrazione:** ⚠️ Non disponibile (non specificata nella registrazione)\n"
-        )
+        # 3. Report Completo Unificato (incluso nello ZIP)
+        if create_zip:
+            tmp_report = tmp_dir / f"{prefix}_report.md"
+            type_info = f"- **Tipologia Registrazione:** {recording_type}\n" if recording_type else ""
+            topic_info = f"- **Argomento:** {topic}\n" if topic else ""
+            date_info = (
+                f"- **Data/Ora registrazione:** {audio_dt_str}\n"
+                if has_audio_dt
+                else "- **Data/Ora registrazione:** ⚠️ Non disponibile (non specificata nella registrazione)\n"
+            )
 
-        parts_section = ""
-        if audio_parts and len(audio_parts) > 1:
-            parts_rows = []
-            for p in audio_parts:
-                parts_rows.append(
-                    f"| {p.get('part', '')} | `{p.get('name', '')}` | {p.get('start_time_str', '')} | {p.get('end_time_str', '')} | {p.get('duration_str', '')} |"
+            parts_section = ""
+            if audio_parts and len(audio_parts) > 1:
+                parts_rows = []
+                for p in audio_parts:
+                    parts_rows.append(
+                        f"| {p.get('part', '')} | `{p.get('name', '')}` | {p.get('start_time_str', '')} | {p.get('end_time_str', '')} | {p.get('duration_str', '')} |"
+                    )
+                parts_section = (
+                    f"\n### Parti Audio Concatenate ({len(audio_parts)} parti unificate):\n"
+                    "| Parte | File sorgente | Inizio | Fine | Durata |\n"
+                    "| :---: | :--- | :---: | :---: | :---: |\n"
+                    + "\n".join(parts_rows)
+                    + "\n"
                 )
-            parts_section = (
-                f"\n### Parti Audio Concatenate ({len(audio_parts)} parti unificate):\n"
-                "| Parte | File sorgente | Inizio | Fine | Durata |\n"
-                "| :---: | :--- | :---: | :---: | :---: |\n"
-                + "\n".join(parts_rows)
-                + "\n"
+
+            rules_section = ""
+            if creation_rules and creation_rules.strip():
+                rules_section = (
+                    "\n<details>\n<summary><b>Regole di creazione applicate al Rielaborato</b></summary>\n\n"
+                    f"```text\n{creation_rules.strip()}\n```\n</details>\n"
+                )
+
+            audio_tts_info = (
+                f"- **Audio Trascrizione (TTS):** `{prefix}_audio.mp3`\n"
+                if (tts_audio_path and Path(tts_audio_path).is_file())
+                else ""
             )
 
-        rules_section = ""
-        if creation_rules and creation_rules.strip():
-            rules_section = (
-                "\n<details>\n<summary><b>Regole di creazione applicate al Rielaborato</b></summary>\n\n"
-                f"```text\n{creation_rules.strip()}\n```\n</details>\n"
-            )
-
-        audio_tts_info = (
-            f"- **Audio Trascrizione (TTS):** `{prefix}_audio.mp3`\n"
-            if (tts_audio_path and Path(tts_audio_path).is_file())
-            else ""
-        )
-
-        unified_content = [
-            f"# Report Studio Audio: {prefix}",
-            f"- **File originale / Lezione:** {original_filename}",
-            f"- **Data elaborazione:** {proc_dt_str}",
-            type_info,
-            topic_info,
-            date_info,
-            audio_tts_info,
-            parts_section,
-            rules_section,
-            "---\n",
-            "## Indice dei Contenuti",
-            "1. [Rielaborato](#1-rielaborato)",
-            "2. [Trascrizione Fluida](#2-trascrizione-fluida)",
-            "3. [Audio Trascrizione TTS](#3-audio-trascrizione-tts)\n",
-            "---\n",
-            "## 1. Rielaborato",
-            final_rielaborato or "_Non ancora generato._",
-            "\n---\n",
-            "## 2. Trascrizione Fluida",
-            fluent_text or "_Non ancora generata._",
-            "\n---\n",
-            "## 3. Audio Trascrizione TTS",
-            (
-                f"File audio parlato generato con sintesi vocale neurale: `{prefix}_audio.mp3`.\n"
-                f"Il file è archiviato nella cartella `{AUDIO_TTS_DIR.name}/` e incluso in questo archivio ZIP."
-            ) if (tts_audio_path and Path(tts_audio_path).is_file()) else "_Non generato per questa sessione._",
-            "\n"
-        ]
-        tmp_report.write_text("\n".join(unified_content), encoding="utf-8")
-        zip_files_to_pack[tmp_report.name] = tmp_report
+            unified_content = [
+                f"# Report Studio Audio: {prefix}",
+                f"- **File originale / Lezione:** {original_filename}",
+                f"- **Data elaborazione:** {proc_dt_str}",
+                type_info,
+                topic_info,
+                date_info,
+                audio_tts_info,
+                parts_section,
+                rules_section,
+                "---\n",
+                "## Indice dei Contenuti",
+                "1. [Rielaborato](#1-rielaborato)",
+                "2. [Trascrizione Fluida](#2-trascrizione-fluida)",
+                "3. [Audio Trascrizione TTS](#3-audio-trascrizione-tts)\n",
+                "---\n",
+                "## 1. Rielaborato",
+                final_rielaborato or "_Non ancora generato._",
+                "\n---\n",
+                "## 2. Trascrizione Fluida",
+                fluent_text or "_Non ancora generata._",
+                "\n---\n",
+                "## 3. Audio Trascrizione TTS",
+                (
+                    f"File audio parlato generato con sintesi vocale neurale: `{prefix}_audio.mp3`.\n"
+                    f"Il file è archiviato nella cartella `{AUDIO_TTS_DIR.name}/` e incluso in questo archivio ZIP."
+                ) if (tts_audio_path and Path(tts_audio_path).is_file()) else "_Non generato per questa sessione._",
+                "\n"
+            ]
+            tmp_report.write_text("\n".join(unified_content), encoding="utf-8")
+            zip_files_to_pack[tmp_report.name] = tmp_report
 
         # 4. Spostamento / Salvataggio file finali nelle cartelle tematiche
         # 4a. Rielaborato (.md) in output/rielaborati/
@@ -1398,9 +1403,10 @@ def save_transcription_session(
             saved_files=saved_files,
         )
 
-        tmp_log = tmp_dir / "log.txt"
-        tmp_log.write_text(log_content, encoding="utf-8")
-        zip_files_to_pack[tmp_log.name] = tmp_log
+        if create_zip:
+            tmp_log = tmp_dir / "log.txt"
+            tmp_log.write_text(log_content, encoding="utf-8")
+            zip_files_to_pack[tmp_log.name] = tmp_log
 
         dest_log_txt = LOGS_DIR / f"{prefix}_log.txt"
         dest_log_txt.write_text(log_content, encoding="utf-8")
@@ -1416,14 +1422,15 @@ def save_transcription_session(
         except Exception as e:
             print(f"[Warning] Impossibile scrivere log.txt cumulativo: {e}")
 
-        # 5. Creazione archivio ZIP in output/zip/
-        zip_name = f"{prefix}.zip"
-        zip_path = ZIP_DIR / zip_name
-        with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for arcname, f_path in zip_files_to_pack.items():
-                if f_path and Path(f_path).is_file():
-                    zf.write(f_path, arcname=arcname)
-        saved_files["zip"] = zip_path
+        # 5. Creazione archivio ZIP in output/zip/ (opzionale)
+        if create_zip:
+            zip_name = f"{prefix}.zip"
+            zip_path = ZIP_DIR / zip_name
+            with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for arcname, f_path in zip_files_to_pack.items():
+                    if f_path and Path(f_path).is_file():
+                        zf.write(f_path, arcname=arcname)
+            saved_files["zip"] = zip_path
 
     return saved_files
 

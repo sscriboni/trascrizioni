@@ -16,6 +16,26 @@ def format_timestamp(seconds: float) -> str:
     return f"{hrs:02d}:{mins:02d}:{secs:02d},{millis:03d}"
 
 
+def _ensure_av_open_compat() -> None:
+    """Garantisce la compatibilità tra faster-whisper e versioni recenti di PyAV prive di metadata_errors."""
+    import av
+    if getattr(av.open, "_compat_patched", False):
+        return
+    orig_open = av.open
+
+    def _compat_open(*args, **kwargs):
+        try:
+            return orig_open(*args, **kwargs)
+        except TypeError as exc:
+            if "metadata_errors" in kwargs and "metadata_errors" in str(exc):
+                kwargs.pop("metadata_errors", None)
+                return orig_open(*args, **kwargs)
+            raise
+
+    _compat_open._compat_patched = True
+    av.open = _compat_open
+
+
 def transcribe_whisper(
     file_path: str,
     model_size: str = "small",
@@ -52,6 +72,7 @@ def transcribe_whisper(
     if progress_callback:
         progress_callback(0.10, "Avvio trascrizione locale con VAD filter...")
 
+    _ensure_av_open_compat()
     segments, info = model.transcribe(
         str(path),
         language=language if language else None,
@@ -294,7 +315,7 @@ def _transcribe_single_gemini_file(
 def transcribe_gemini_audio(
     file_path: str,
     api_key: Optional[str] = None,
-    model_name: str = "gemini-flash-lite-latest",
+    model_name: str = "gemini-3.5-flash-lite",
     recording_type: str = "Generale",
     extra_context: str = "",
     max_chunk_duration_sec: float = 1200.0,
