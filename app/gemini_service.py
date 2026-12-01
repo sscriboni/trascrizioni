@@ -5,7 +5,8 @@ from pathlib import Path
 from typing import Optional, Callable, Tuple, Dict, Any
 from dotenv import load_dotenv
 
-ENV_PATH = Path(__file__).parent / ".env"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ENV_PATH = PROJECT_ROOT / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
 
 
@@ -275,7 +276,7 @@ FACTORY_RIELABORATO_PRESETS = {
 RIELABORATO_RULE_PRESETS = FACTORY_RIELABORATO_PRESETS.copy()
 
 # File di persistenza locale per le regole memorizzate
-RULES_CONFIG_FILE = Path(__file__).parent / "rules_presets.json"
+RULES_CONFIG_FILE = PROJECT_ROOT / "rules_presets.json"
 
 
 def get_gcs_config_bucket_name() -> Optional[str]:

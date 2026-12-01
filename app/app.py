@@ -255,6 +255,17 @@ with st.sidebar:
             help="gemini-3.5-flash-lite è ultra-veloce, compatibile con l'API stabile v1 e ha altissima disponibilità per evitare l'errore di sovraccarico temporaneo (503).",
         )
 
+        gemini_overlap_sec = 10
+        if "Gemini Audio" in engine_choice:
+            gemini_overlap_sec = st.slider(
+                "Overlap segmenti audio (secondi):",
+                min_value=0,
+                max_value=30,
+                value=10,
+                step=5,
+                help="Sovrapposizione tra segmenti consecutivi per file lunghi (>22 min): evita allucinazioni e tagli di parole ai confini. Imposta 0 per disattivare.",
+            )
+
     with st.expander("🔊 Sintesi Vocale (Text-to-Speech)", expanded=False):
         tts_voice = st.selectbox(
             "Voce Narrante (Edge TTS):",
@@ -302,7 +313,7 @@ audio_source_type = st.radio(
     horizontal=True,
 )
 
-workspace_dir = Path(__file__).parent
+workspace_dir = Path(__file__).resolve().parent.parent
 media_extensions = {".mp3", ".mp4", ".wav", ".m4a", ".ogg", ".aac", ".wma", ".flac", ".webm", ".mkv"}
 
 # Lista delle lezioni configurate pronte per l'elaborazione del lotto
@@ -902,6 +913,7 @@ if start_btn:
                                     model_name=gemini_model,
                                     recording_type=effective_rec_type,
                                     extra_context=lesson_extra_context,
+                                    overlap_sec=float(gemini_overlap_sec),
                                     progress_callback=lambda prog, msg: status_box.write(f"🎙️ {msg}"),
                                 )
                             else:

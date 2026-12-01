@@ -91,7 +91,7 @@ def transcribe_media(
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Uso: python trascrivi.py percorso_file.mp3 [altro_file1.mp3 altro_file2.mp3 ...]")
+        print("Uso: python app/trascrivi.py percorso_file.mp3 [altro_file1.mp3 altro_file2.mp3 ...]")
         sys.exit(1)
 
     input_files = sys.argv[1:]

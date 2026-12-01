@@ -1,6 +1,8 @@
 import os
+import re
 import time
 import tempfile
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable, Optional, Tuple, List, Dict
 import torch
@@ -192,6 +194,141 @@ from audio_utils import (
     adjust_block_timestamps,
 )
 
+_TIMESTAMP_TOKEN_RE = re.compile(r"^\[\d{1,2}:\d{2}(?::\d{2})?\]$")
+_WORD_STRIP_RE = re.compile(r"[^\wàèéìòùÀÈÉÌÒÙ]+")
+
+
+def _tokenize_with_offsets(text: str) -> List[Tuple[str, int, int]]:
+    """
+    Estrae i token testuali normalizzati (escludendo i timestamp [HH:MM:SS]/[MM:SS])
+    insieme ai relativi offset carattere (start, end) nel testo originale.
+    """
+    tokens: List[Tuple[str, int, int]] = []
+    for match in re.finditer(r"\S+", text):
+        raw_tok = match.group(0)
+        if _TIMESTAMP_TOKEN_RE.match(raw_tok):
+            continue
+        norm = _WORD_STRIP_RE.sub("", raw_tok.lower())
+        if norm:
+            tokens.append((norm, match.start(), match.end()))
+    return tokens
+
+
+def _extract_tail_context(text: str, max_chars: int = 400) -> str:
+    """Estrae gli ultimi ~max_chars caratteri della trascrizione precedente senza timestamp."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"\[\d{1,2}:\d{2}(?::\d{2})?\]\s*", "", text).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if len(cleaned) <= max_chars:
+        return cleaned
+    snippet = cleaned[-max_chars:]
+    first_space = snippet.find(" ")
+    if first_space != -1 and first_space < 40:
+        snippet = snippet[first_space + 1:]
+    return snippet.strip()
+
+
+def merge_overlapping_transcripts(
+    prev_text: str,
+    next_text: str,
+    overlap_sec: float = 10.0,
+) -> str:
+    """
+    Unisce due segmenti trascritti con sovrapposizione acustica (overlap_sec),
+    individuando e rimuovendo in modo fuzzy la porzione duplicata in testa a next_text.
+    Se non rileva una sovrapposizione affidabile (es. silenzio al confine),
+    unisce i due testi integralmente senza perdere contenuto.
+    """
+    prev_clean = (prev_text or "").strip()
+    next_clean = (next_text or "").strip()
+    if not prev_clean:
+        return next_clean
+    if not next_clean:
+        return prev_clean
+    if overlap_sec <= 0:
+        return f"{prev_clean}\n\n{next_clean}"
+
+    prev_tokens = _tokenize_with_offsets(prev_clean)
+    next_tokens = _tokenize_with_offsets(next_clean)
+    if not prev_tokens or not next_tokens:
+        return f"{prev_clean}\n\n{next_clean}"
+
+    window_words = max(60, int(overlap_sec * 6))
+    prev_tail = prev_tokens[-window_words:]
+    next_head = next_tokens[:window_words]
+
+    prev_words = [t[0] for t in prev_tail]
+    next_words = [t[0] for t in next_head]
+
+    matcher = SequenceMatcher(None, prev_words, next_words, autojunk=False)
+    blocks = [b for b in matcher.get_matching_blocks() if b.size > 0]
+
+    # Filtra blocchi plausibili nella zona di confine (fine di prev_tail -> inizio di next_head)
+    cut_next_idx: Optional[int] = None
+    if blocks:
+        # Cerca la migliore sequenza di blocchi che termini vicino alla fine di prev_tail
+        # e inizi vicino all'inizio di next_head
+        candidate_blocks = [
+            b for b in blocks
+            if (b.a + b.size) >= len(prev_words) - 18 and b.b <= 25
+        ]
+        # Prova anche a raggruppare blocchi contigui/vicini nella zona finale di prev_tail
+        if candidate_blocks:
+            # Ancoriamo dall'ultimo blocco che arriva vicino alla fine di prev_tail
+            best_group = None
+            for idx_end in range(len(blocks) - 1, -1, -1):
+                end_b = blocks[idx_end]
+                if (end_b.a + end_b.size) < len(prev_words) - 8:
+                    continue
+                # Risali i blocchi precedenti coerenti (con piccolo gap tollerato)
+                group = [end_b]
+                for idx_prev in range(idx_end - 1, -1, -1):
+                    cur_b = blocks[idx_prev]
+                    first_b = group[0]
+                    gap_a = first_b.a - (cur_b.a + cur_b.size)
+                    gap_b = first_b.b - (cur_b.b + cur_b.size)
+                    if 0 <= gap_a <= 6 and 0 <= gap_b <= 6:
+                        group.insert(0, cur_b)
+                    else:
+                        break
+                first_b = group[0]
+                if first_b.b > 15:
+                    continue
+                matched_words = sum(b.size for b in group)
+                max_block = max(b.size for b in group)
+                span_a = (end_b.a + end_b.size) - first_b.a
+                span_b = (end_b.b + end_b.size) - first_b.b
+                span_len = max(span_a, span_b, 1)
+                ratio = matched_words / span_len
+
+                is_valid = (
+                    (matched_words >= 4 and ratio >= 0.65)
+                    or (max_block >= 3 and (end_b.a + end_b.size) >= len(prev_words) - 5 and first_b.b <= 10)
+                )
+                if is_valid:
+                    if best_group is None or matched_words > best_group[0]:
+                        best_group = (matched_words, end_b.b + end_b.size)
+
+            if best_group is not None:
+                cut_next_idx = best_group[1]
+
+    if cut_next_idx is None:
+        return f"{prev_clean}\n\n{next_clean}"
+
+    cut_char = next_head[cut_next_idx - 1][2]
+    remainder = next_clean[cut_char:]
+    remainder = re.sub(r"^[\s,;:–—-]+", "", remainder)
+    remainder = re.sub(r"^[.!?…]+\s*", "", remainder)
+
+    if not remainder.strip():
+        return prev_clean
+
+    # Se prev_clean termina con punteggiatura forte o remainder inizia con timestamp/a capo, separa con paragrafo
+    if prev_clean[-1] in ".!?…:" or remainder.startswith("["):
+        return f"{prev_clean}\n\n{remainder.lstrip()}"
+    return f"{prev_clean} {remainder.lstrip()}"
+
 
 def _transcribe_single_gemini_file(
     client,
@@ -201,6 +338,7 @@ def _transcribe_single_gemini_file(
     recording_type: str = "Generale",
     extra_context: str = "",
     chunk_info: Optional[Dict] = None,
+    previous_tail_text: str = "",
     progress_callback: Optional[Callable[[float, str], None]] = None,
     prog_start: float = 0.1,
     prog_end: float = 0.9,
@@ -258,6 +396,19 @@ def _transcribe_single_gemini_file(
                 f"Questa registrazione costituisce il Segmento {chunk_info['chunk_index']} di {chunk_info['total_chunks']} "
                 f"della registrazione complessiva (intervallo temporale: da {chunk_info['start_time_str']} a {chunk_info['end_time_str']}).\n"
             )
+            ov_sec = chunk_info.get("overlap_seconds", 0.0)
+            if chunk_info.get("chunk_index", 1) > 1 and ov_sec > 0:
+                time_guideline += (
+                    f"NOTA CONTINUITÀ: I primi ~{int(round(ov_sec))} secondi di questo segmento si sovrappongono intenzionalmente "
+                    "alla fine del segmento precedente per garantire continuità acustica ed evitare errori all'attacco. "
+                    "Trascrivi comunque fedelmente tutto l'audio di questo segmento dall'inizio alla fine senza inventare parole o saltare frasi "
+                    "(la deduplicazione della sovrapposizione avverrà automaticamente in seguito).\n"
+                )
+                if previous_tail_text:
+                    time_guideline += (
+                        f"Ultime frasi trascritte del segmento precedente (solo come contesto lessicale/interlocutori): "
+                        f"«{previous_tail_text}»\n"
+                    )
 
         prompt = (
             f"Ascolta con la massima attenzione questo file audio in lingua italiana ({context_str}) ed esegui una trascrizione integrale, "
@@ -319,13 +470,14 @@ def transcribe_gemini_audio(
     recording_type: str = "Generale",
     extra_context: str = "",
     max_chunk_duration_sec: float = 1200.0,
+    overlap_sec: float = 10.0,
     progress_callback: Optional[Callable[[float, str], None]] = None
 ) -> Tuple[str, str, List[Dict]]:
     """
     Trascrive un file audio utilizzando Google Gemini Audio API (tramite File API).
     Per file di durata estesa (> 22 minuti), applica automaticamente la suddivisione in segmenti
-    da ~20 minuti con PyAV e riallineamento dei timestamp per evitare qualsiasi troncamento
-    o omissione da limite token di output.
+    da ~20 minuti con PyAV, overlap configurabile (default 10s), riallineamento dei timestamp
+    e deduplicazione automatica del testo sovrapposto per evitare troncamenti e allucinazioni.
     """
     from google import genai
 
@@ -345,10 +497,11 @@ def transcribe_gemini_audio(
     try:
         dur_sec = get_media_duration(upload_path)
 
-        # Se l'audio supera ~22 minuti (max_chunk_duration_sec + 120s), dividi in segmenti
+        # Se l'audio supera ~22 minuti (max_chunk_duration_sec + 120s), dividi in segmenti con overlap
         chunks = split_audio_into_chunks(
             input_path=upload_path,
             max_chunk_duration_sec=max_chunk_duration_sec,
+            overlap_sec=overlap_sec,
             output_format="mp3",
             sample_rate=44100,
             bitrate=64000,
@@ -356,18 +509,21 @@ def transcribe_gemini_audio(
         )
 
         total_chunks = len(chunks)
-        all_chunk_texts = []
 
         if total_chunks > 1:
             if progress_callback:
+                ov_msg = f", overlap {int(round(overlap_sec))}s" if overlap_sec > 0 else ""
                 progress_callback(
                     0.08,
-                    f"Rilevati {total_chunks} segmenti audio ({format_seconds(dur_sec)} totali). Avvio trascrizione progressiva..."
+                    f"Rilevati {total_chunks} segmenti audio ({format_seconds(dur_sec)} totali{ov_msg}). Avvio trascrizione progressiva..."
                 )
 
+            merged_text = ""
             for idx, c in enumerate(chunks, start=1):
                 prog_start = 0.10 + 0.85 * ((idx - 1) / total_chunks)
                 prog_end = 0.10 + 0.85 * (idx / total_chunks)
+
+                prev_tail = _extract_tail_context(merged_text) if idx > 1 and merged_text else ""
 
                 c_text = _transcribe_single_gemini_file(
                     client=client,
@@ -377,12 +533,20 @@ def transcribe_gemini_audio(
                     recording_type=recording_type,
                     extra_context=extra_context,
                     chunk_info=c,
+                    previous_tail_text=prev_tail,
                     progress_callback=progress_callback,
                     prog_start=prog_start,
                     prog_end=prog_end,
                 )
                 if c_text:
-                    all_chunk_texts.append(c_text)
+                    if not merged_text:
+                        merged_text = c_text
+                    else:
+                        merged_text = merge_overlapping_transcripts(
+                            merged_text,
+                            c_text,
+                            overlap_sec=c.get("overlap_seconds", overlap_sec),
+                        )
 
                 # Rimuovi file temporaneo del chunk
                 if c.get("is_temp") and Path(c["path"]).exists():
@@ -391,7 +555,7 @@ def transcribe_gemini_audio(
                     except Exception:
                         pass
 
-            raw_text = "\n\n".join(all_chunk_texts).strip()
+            raw_text = merged_text.strip()
 
         else:
             # File singolo <= 35 minuti

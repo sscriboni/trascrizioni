@@ -42,8 +42,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo Avvio di app.py con %PYTHON_CMD%...
-%PYTHON_CMD% -m streamlit run app.py
+echo Avvio di app/app.py con %PYTHON_CMD%...
+%PYTHON_CMD% -m streamlit run app/app.py
 
 if errorlevel 1 (
     echo.

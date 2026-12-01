@@ -99,10 +99,10 @@ In alternativa, potrai inserire e salvare la chiave API direttamente dalla barra
 
 ### Avvio della Dashboard Web (Streamlit)
 
-- **Su Windows (consigliato):** fai doppio clic su `avvia_dashboard.bat`. Lo script carica automaticamente le variabili da `.env`, attiva `.venv` (o `venv`) se presente, verifica Streamlit e avvia `app.py`.
+- **Su Windows (consigliato):** fai doppio clic su `avvia_dashboard.bat`. Lo script carica automaticamente le variabili da `.env`, attiva `.venv` (o `venv`) se presente, verifica Streamlit e avvia `app/app.py`.
 - **Da terminale (Windows / macOS / Linux):**
   ```bash
-  streamlit run app.py
+  streamlit run app/app.py
   ```
   L'interfaccia si aprirà automaticamente nel browser all'indirizzo `http://localhost:8501`.
 
@@ -131,17 +131,17 @@ In alternativa, potrai inserire e salvare la chiave API direttamente dalla barra
 
 ### Uso degli Strumenti da Riga di Comando
 
-#### Trascrizione locale rapida (`trascrivi.py`)
+#### Trascrizione locale rapida (`app/trascrivi.py`)
 ```bash
-python trascrivi.py percorso/al/file.mp3
+python app/trascrivi.py percorso/al/file.mp3
 ```
 Genera nella stessa cartella del file sorgente: `<nome>.txt`, `<nome>.srt` e `<nome>_audio_tts.mp3`.
 
-#### Estrazione e compressione audio da video (`converti_audio.py`)
+#### Estrazione e compressione audio da video (`app/converti_audio.py`)
 - Su Windows puoi fare doppio clic su `converti_in_audio.bat` o trascinarvi sopra un file video.
 - Da terminale:
   ```bash
-  python converti_audio.py percorso/al/video.mp4
+  python app/converti_audio.py percorso/al/video.mp4
   ```
 
 ---
@@ -157,22 +157,25 @@ Per tutti i dettagli consulta la guida dedicata in [`README_CLOUD_RUN.md`](READM
 
 ```text
 trascrizioni/
-├── app.py                    # Interfaccia web principale Streamlit
-├── avvia_dashboard.bat       # Script di avvio rapido su Windows
-├── transcription_service.py  # Motore ASR (Gemini Audio & faster-whisper)
-├── gemini_service.py         # Elaborazione testi, rielaborati e gestione preset Gemini
-├── tts_service.py            # Sintesi vocale neurale con Microsoft Edge TTS
-├── audio_utils.py            # Concatenazione e ispezione media tramite PyAV
-├── export_utils.py           # Salvataggio output, generazione PDF e archivi ZIP
-├── drive_service.py          # Download file da Google Drive
-├── rules_presets.json        # Preset salvati per trascrizione fluida e rielaborato
-├── trascrivi.py              # Script CLI per trascrizione locale veloce
-├── converti_audio.py         # Utility CLI per estrazione/compressione audio da video
-├── requirements.txt          # Dipendenze Python
-├── .env.example              # Template variabili d'ambiente
-├── Dockerfile                # Containerizzazione per Cloud Run
-├── README_CLOUD_RUN.md       # Guida al deploy su Google Cloud Run
-├── audio/                    # Cartella di input per i file da elaborare
-├── audio elaborati/          # Archivio automatico dei file già elaborati
-└── output/                   # Risultati organizzati (trascrizioni, rielaborati, audio_tts, zip, log)
+├── app/
+│   ├── app.py                    # Interfaccia web principale Streamlit
+│   ├── transcription_service.py  # Motore ASR (Gemini Audio & faster-whisper)
+│   ├── gemini_service.py         # Elaborazione testi, rielaborati e gestione preset Gemini
+│   ├── tts_service.py            # Sintesi vocale neurale con Microsoft Edge TTS
+│   ├── audio_utils.py            # Concatenazione, split con overlap e ispezione media (PyAV)
+│   ├── export_utils.py           # Salvataggio output, generazione PDF e archivi ZIP
+│   ├── drive_service.py          # Download file da Google Drive
+│   ├── trascrivi.py              # Script CLI per trascrizione locale veloce
+│   └── converti_audio.py         # Utility CLI per estrazione/compressione audio da video
+├── avvia_dashboard.bat           # Script di avvio rapido su Windows
+├── converti_in_audio.bat         # Avvio rapido convertitore audio su Windows
+├── rules_presets.json            # Preset salvati per trascrizione fluida e rielaborato
+├── requirements.txt              # Dipendenze Python
+├── .env.example                  # Template variabili d'ambiente
+├── Dockerfile                    # Containerizzazione per Cloud Run
+├── README.md                     # Documentazione principale
+├── README_CLOUD_RUN.md           # Guida al deploy su Google Cloud Run
+├── audio/                        # Cartella di input per i file da elaborare
+├── audio elaborati/              # Archivio automatico dei file già elaborati
+└── output/                       # Risultati organizzati (trascrizioni, rielaborati, audio_tts, zip, log)
 ```

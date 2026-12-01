@@ -1,6 +1,7 @@
 import os
 import re
 import tempfile
+from collections import deque
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional, Callable
 import av
@@ -209,6 +210,7 @@ def concatenate_audio_files(
 def split_audio_into_chunks(
     input_path: str,
     max_chunk_duration_sec: float = 1200.0,
+    overlap_sec: float = 10.0,
     output_format: str = "mp3",
     sample_rate: int = 44100,
     bitrate: int = 64000,
@@ -216,12 +218,13 @@ def split_audio_into_chunks(
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> List[Dict]:
     """
-    Divide un file audio o video lungo in segmenti contigui (default ~20 minuti)
+    Divide un file audio o video lungo in segmenti (default ~20 minuti) con eventuale
+    sovrapposizione iniziale (overlap_sec, default 10s) tra segmenti consecutivi,
     in un unico passaggio sequenziale (single-pass streaming) con PyAV.
-    
+
     Se la durata totale è inferiore o uguale a max_chunk_duration_sec + 120s (es. <= 22 minuti),
     restituisce direttamente il file originale senza divisione.
-    
+
     Ritorna una lista di dizionari con i metadati dei segmenti:
     [
         {
@@ -229,8 +232,10 @@ def split_audio_into_chunks(
             "total_chunks": 3,
             "path": "/percorso/chunk_001.mp3",
             "start_seconds": 0.0,
+            "logical_start_seconds": 0.0,
             "end_seconds": 1200.0,
             "duration_seconds": 1200.0,
+            "overlap_seconds": 0.0,
             "start_time_str": "00:00",
             "end_time_str": "20:00",
             "is_temp": True
@@ -242,6 +247,7 @@ def split_audio_into_chunks(
     if not in_p.is_file():
         raise FileNotFoundError(f"File multimediale non trovato: {input_path}")
 
+    overlap_sec = max(0.0, min(float(overlap_sec), max_chunk_duration_sec / 2.0))
     total_duration = get_media_duration(str(in_p))
 
     # Se rientra nel margine di sicurezza (entro 22 minuti), non suddividere
@@ -251,8 +257,10 @@ def split_audio_into_chunks(
             "total_chunks": 1,
             "path": str(in_p),
             "start_seconds": 0.0,
+            "logical_start_seconds": 0.0,
             "end_seconds": total_duration,
             "duration_seconds": total_duration,
+            "overlap_seconds": 0.0,
             "start_time_str": format_seconds(0.0),
             "end_time_str": format_seconds(total_duration),
             "is_temp": False,
@@ -270,9 +278,14 @@ def split_audio_into_chunks(
     codec_name = "libmp3lame"
     container_format = "mp3"
     chunk_samples_target = int(max_chunk_duration_sec * target_rate)
+    overlap_samples_target = int(overlap_sec * target_rate)
 
     if progress_callback:
-        progress_callback(0.02, f"Avvio suddivisione audio ({format_seconds(total_duration)}) in segmenti da ~{int(max_chunk_duration_sec // 60)} min...")
+        ov_note = f" con overlap di {int(round(overlap_sec))}s" if overlap_sec > 0 else ""
+        progress_callback(
+            0.02,
+            f"Avvio suddivisione audio ({format_seconds(total_duration)}) in segmenti da ~{int(max_chunk_duration_sec // 60)} min{ov_note}...",
+        )
 
     chunks_meta: List[Dict] = []
 
@@ -289,8 +302,15 @@ def split_audio_into_chunks(
 
         current_chunk_idx = 1
         samples_in_current_chunk = 0
+        new_samples_in_current_chunk = 0
         total_samples_processed = 0
         current_chunk_start_sec = 0.0
+        current_chunk_logical_start_sec = 0.0
+        current_chunk_overlap_sec = 0.0
+
+        # Ring buffer dei frame ricampionati per l'overlap tra segmenti consecutivi
+        overlap_buffer: deque = deque()
+        overlap_buffer_samples = 0
 
         chunk_file_path = str(t_dir / f"{in_p.stem}_chunk_{current_chunk_idx:03d}.{output_format}")
         out_container = av.open(chunk_file_path, mode="w", format=container_format)
@@ -309,47 +329,84 @@ def split_audio_into_chunks(
                 "chunk_index": current_chunk_idx,
                 "path": chunk_file_path,
                 "start_seconds": current_chunk_start_sec,
+                "logical_start_seconds": current_chunk_logical_start_sec,
                 "end_seconds": end_sec,
                 "duration_seconds": dur_sec,
+                "overlap_seconds": current_chunk_overlap_sec,
                 "start_time_str": format_seconds(current_chunk_start_sec),
                 "end_time_str": format_seconds(end_sec),
                 "is_temp": True,
             })
 
+        def push_to_overlap_buffer(r_frame):
+            nonlocal overlap_buffer_samples
+            if overlap_samples_target <= 0:
+                return
+            arr = r_frame.to_ndarray().copy()
+            n_samp = r_frame.samples
+            overlap_buffer.append((arr, n_samp))
+            overlap_buffer_samples += n_samp
+            while len(overlap_buffer) > 1 and (overlap_buffer_samples - overlap_buffer[0][1]) >= overlap_samples_target:
+                _, removed_samp = overlap_buffer.popleft()
+                overlap_buffer_samples -= removed_samp
+
+        def open_next_chunk_with_overlap():
+            nonlocal current_chunk_idx, current_chunk_start_sec, current_chunk_logical_start_sec
+            nonlocal current_chunk_overlap_sec, samples_in_current_chunk, new_samples_in_current_chunk
+            nonlocal chunk_file_path, out_container, out_stream
+
+            current_chunk_idx += 1
+            actual_overlap_samples = overlap_buffer_samples if overlap_samples_target > 0 else 0
+            current_chunk_logical_start_sec = total_samples_processed / target_rate
+            current_chunk_overlap_sec = actual_overlap_samples / target_rate
+            current_chunk_start_sec = max(0.0, (total_samples_processed - actual_overlap_samples) / target_rate)
+            samples_in_current_chunk = 0
+            new_samples_in_current_chunk = 0
+
+            chunk_file_path = str(t_dir / f"{in_p.stem}_chunk_{current_chunk_idx:03d}.{output_format}")
+            out_container = av.open(chunk_file_path, mode="w", format=container_format)
+            out_stream = out_container.add_stream(codec_name, rate=target_rate)
+            out_stream.bit_rate = bitrate
+
+            if actual_overlap_samples > 0:
+                for arr, _n_samp in overlap_buffer:
+                    replay_frame = av.AudioFrame.from_ndarray(arr, format=target_format, layout=target_layout)
+                    replay_frame.sample_rate = target_rate
+                    replay_frame.pts = samples_in_current_chunk
+                    samples_in_current_chunk += replay_frame.samples
+                    for packet in out_stream.encode(replay_frame):
+                        out_container.mux(packet)
+
         for frame in in_container.decode(in_stream):
             for r_frame in resampler.resample(frame):
                 r_frame.pts = samples_in_current_chunk
                 samples_in_current_chunk += r_frame.samples
+                new_samples_in_current_chunk += r_frame.samples
                 total_samples_processed += r_frame.samples
+                push_to_overlap_buffer(r_frame)
                 for packet in out_stream.encode(r_frame):
                     out_container.mux(packet)
 
-                # Segmento completato: chiudi e apri il successivo
-                if samples_in_current_chunk >= chunk_samples_target:
+                # Segmento completato: chiudi e apri il successivo con overlap iniziale
+                if new_samples_in_current_chunk >= chunk_samples_target:
                     close_current_chunk()
-
-                    current_chunk_idx += 1
-                    current_chunk_start_sec = total_samples_processed / target_rate
-                    samples_in_current_chunk = 0
-                    chunk_file_path = str(t_dir / f"{in_p.stem}_chunk_{current_chunk_idx:03d}.{output_format}")
-                    out_container = av.open(chunk_file_path, mode="w", format=container_format)
-                    out_stream = out_container.add_stream(codec_name, rate=target_rate)
-                    out_stream.bit_rate = bitrate
+                    open_next_chunk_with_overlap()
 
                     if progress_callback and total_duration > 0:
                         prog = min(0.95, (total_samples_processed / target_rate) / total_duration)
-                        progress_callback(prog, f"Creato segmento {current_chunk_idx - 1} ({format_seconds(current_chunk_start_sec)})...")
+                        progress_callback(prog, f"Creato segmento {current_chunk_idx - 1} ({format_seconds(current_chunk_logical_start_sec)})...")
 
         # Svuota buffer finale del resampler
         for r_frame in resampler.resample(None):
             r_frame.pts = samples_in_current_chunk
             samples_in_current_chunk += r_frame.samples
+            new_samples_in_current_chunk += r_frame.samples
             total_samples_processed += r_frame.samples
             for packet in out_stream.encode(r_frame):
                 out_container.mux(packet)
 
-        # Salva o chiudi l'ultimo segmento
-        if samples_in_current_chunk > 0:
+        # Salva l'ultimo segmento solo se contiene audio nuovo (o è l'unico segmento)
+        if new_samples_in_current_chunk > 0 or (current_chunk_idx == 1 and samples_in_current_chunk > 0):
             close_current_chunk()
         else:
             out_container.close()

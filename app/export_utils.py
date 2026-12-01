@@ -20,7 +20,7 @@ except ImportError:
     REPORTLAB_AVAILABLE = False
 
 
-WORKSPACE_DIR = Path(__file__).parent
+WORKSPACE_DIR = Path(__file__).resolve().parent.parent
 AUDIO_INPUT_DIR = WORKSPACE_DIR / "audio"
 AUDIO_PROCESSED_DIR = WORKSPACE_DIR / "audio elaborati"
 OUTPUT_DIR = WORKSPACE_DIR / "output"
